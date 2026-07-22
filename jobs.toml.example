@@ -1,0 +1,22 @@
+# Copy this file to ~/.config/routines/jobs.toml and uncomment jobs to use them.
+
+#[jobs.refresh-auth]
+#schedule = "daily"
+#window = "05:00-12:00"
+#cwd = "~"
+#entrypoint = "/path/to/jobs/refresh-auth"
+#timeout = "5m"
+#isolation = "host"
+#requires = ["keychain"]
+#enabled = true
+
+#[jobs.morning-report]
+#schedule = "weekly:monday"
+#window = "06:00-11:00"
+#cwd = "/path/to/workspace"
+#entrypoint = "/path/to/jobs/morning-report"
+#guard = "/path/to/guards/is-on-call"
+#timeout = "10m"
+#isolation = "host"
+#requires = []
+#enabled = true

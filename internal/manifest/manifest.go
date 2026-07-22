@@ -1,0 +1,133 @@
+package manifest
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+	"github.com/ramsrib/routines/internal/schedule"
+)
+
+type rawJob struct {
+	Schedule   string   `toml:"schedule"`
+	Window     string   `toml:"window"`
+	CWD        string   `toml:"cwd"`
+	Entrypoint string   `toml:"entrypoint"`
+	Guard      string   `toml:"guard"`
+	Timeout    string   `toml:"timeout"`
+	Isolation  string   `toml:"isolation"`
+	Requires   []string `toml:"requires"`
+	Enabled    *bool    `toml:"enabled"`
+}
+
+type rawManifest struct {
+	Jobs map[string]rawJob `toml:"jobs"`
+}
+
+type Job struct {
+	Name, ScheduleText, WindowText, CWD, Entrypoint, Guard, Isolation string
+	Schedule                                                          schedule.Schedule
+	Window                                                            *schedule.Window
+	Timeout                                                           time.Duration
+	Requires                                                          []string
+	Enabled                                                           bool
+}
+
+type Manifest struct {
+	Path, Dir string
+	Jobs      map[string]Job
+}
+
+func Load(path string) (*Manifest, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, fmt.Errorf("manifest: %w", err)
+	}
+	resolved, err = filepath.Abs(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("manifest: %w", err)
+	}
+	var raw rawManifest
+	if _, err := toml.DecodeFile(resolved, &raw); err != nil {
+		return nil, fmt.Errorf("manifest: %w", err)
+	}
+	m := &Manifest{Path: resolved, Dir: filepath.Dir(resolved), Jobs: make(map[string]Job)}
+	for name, r := range raw.Jobs {
+		job, err := makeJob(name, r, m.Dir)
+		if err != nil {
+			return nil, fmt.Errorf("job %q: %w", name, err)
+		}
+		m.Jobs[name] = job
+	}
+	return m, nil
+}
+
+func makeJob(name string, r rawJob, dir string) (Job, error) {
+	s, err := schedule.Parse(r.Schedule)
+	if err != nil {
+		return Job{}, err
+	}
+	w, err := schedule.ParseWindow(r.Window)
+	if err != nil {
+		return Job{}, err
+	}
+	timeout := 10 * time.Minute
+	if r.Timeout != "" {
+		timeout, err = time.ParseDuration(r.Timeout)
+		if err != nil || timeout <= 0 {
+			return Job{}, fmt.Errorf("invalid timeout %q", r.Timeout)
+		}
+	}
+	isolation := r.Isolation
+	if isolation == "" {
+		isolation = "host"
+	}
+	if isolation != "host" && isolation != "podman" && !(strings.HasPrefix(isolation, "remote:") && len(strings.TrimPrefix(isolation, "remote:")) > 0) {
+		return Job{}, fmt.Errorf("invalid isolation %q", isolation)
+	}
+	entry := expandHome(r.Entrypoint)
+	if entry == "" {
+		return Job{}, fmt.Errorf("entrypoint is required")
+	}
+	if !filepath.IsAbs(entry) {
+		entry = filepath.Join(dir, entry)
+	}
+	info, err := os.Stat(entry)
+	if err != nil {
+		return Job{}, fmt.Errorf("entrypoint %q: %w", entry, err)
+	}
+	if info.IsDir() {
+		return Job{}, fmt.Errorf("entrypoint %q is not a file", entry)
+	}
+	if info.Mode().Perm()&0111 == 0 {
+		return Job{}, fmt.Errorf("entrypoint %q is not executable", entry)
+	}
+	cwd := expandHome(r.CWD)
+	if cwd == "" {
+		cwd = dir
+	} else if !filepath.IsAbs(cwd) {
+		cwd = filepath.Join(dir, cwd)
+	}
+	enabled := true
+	if r.Enabled != nil {
+		enabled = *r.Enabled
+	}
+	return Job{Name: name, ScheduleText: r.Schedule, WindowText: r.Window, CWD: filepath.Clean(cwd), Entrypoint: filepath.Clean(entry), Guard: r.Guard, Timeout: timeout, Isolation: isolation, Requires: r.Requires, Enabled: enabled, Schedule: s, Window: w}, nil
+}
+
+func expandHome(path string) string {
+	if path != "~" && !strings.HasPrefix(path, "~/") {
+		return path
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return path
+	}
+	if path == "~" {
+		return home
+	}
+	return filepath.Join(home, strings.TrimPrefix(path, "~/"))
+}

@@ -1,0 +1,132 @@
+package state
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+)
+
+type JobState struct {
+	LastRun       string `json:"last_run,omitempty"`
+	LastStatus    string `json:"last_status,omitempty"`
+	LastExit      int    `json:"last_exit"`
+	LastGuardSkip string `json:"last_guard_skip,omitempty"`
+}
+type State struct {
+	Jobs map[string]JobState `json:"jobs"`
+}
+
+func Dir() (string, error) {
+	if base := os.Getenv("XDG_STATE_HOME"); base != "" {
+		return filepath.Join(base, "routines"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "state", "routines"), nil
+}
+func Load(path string) (State, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return State{Jobs: map[string]JobState{}}, nil
+	}
+	if err != nil {
+		return State{Jobs: map[string]JobState{}}, err
+	}
+	var s State
+	if err := json.Unmarshal(b, &s); err != nil {
+		return State{Jobs: map[string]JobState{}}, err
+	}
+	if s.Jobs == nil {
+		s.Jobs = map[string]JobState{}
+	}
+	return s, nil
+}
+func Save(path string, s State) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	f, err := os.CreateTemp(filepath.Dir(path), ".state-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	ok := false
+	defer func() {
+		f.Close()
+		if !ok {
+			os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0600); err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	ok = true
+	d, err := os.Open(filepath.Dir(path))
+	if err == nil {
+		defer d.Close()
+		_ = d.Sync()
+	}
+	return nil
+}
+
+type Lock struct{ file *os.File }
+
+func TryLock(dir string) (*Lock, bool, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, false, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "state.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, false, err
+	}
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		f.Close()
+		return nil, false, nil
+	}
+	if err != nil {
+		f.Close()
+		return nil, false, err
+	}
+	return &Lock{file: f}, true, nil
+}
+func (l *Lock) Close() error {
+	if l == nil || l.file == nil {
+		return nil
+	}
+	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
+	return l.file.Close()
+}
+func ParseRun(value string) (*time.Time, error) {
+	if value == "" {
+		return nil, nil
+	}
+	t, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return nil, fmt.Errorf("invalid last_run: %w", err)
+	}
+	return &t, nil
+}
