@@ -30,7 +30,7 @@ cp jobs.toml.example ~/.config/routines/jobs.toml   # edit to taste
 routines list             # what's registered
 routines tick --dry-run   # what would run right now, and why/why not
 routines run <name>       # run one job immediately (ignores schedule)
-routines status           # last run / status / exit code per job
+routines status           # last run / status / exit code / next due per job
 ```
 
 ## Manifest

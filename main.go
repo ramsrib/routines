@@ -154,6 +154,7 @@ func tick(path, configDir string, args []string) int {
 		fmt.Fprintf(os.Stderr, "warning: state unreadable; treating as empty: %v\n", err)
 	}
 	now := time.Now()
+	fmt.Printf("tick %s (trigger=%s)\n", now.Format(time.RFC3339), *trigger)
 	changed := false
 	for _, name := range names(m) {
 		j := m.Jobs[name]
@@ -297,21 +298,35 @@ func status(path string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: state unreadable; treating as empty: %v\n", err)
 	}
+	now := time.Now()
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tLAST RUN\tSTATUS\tEXIT")
+	fmt.Fprintln(w, "NAME\tLAST RUN\tSTATUS\tEXIT\tNEXT DUE")
 	for _, name := range names(m) {
+		j := m.Jobs[name]
 		js, ok := st.Jobs[name]
-		if !ok || js.LastRun == "" {
-			fmt.Fprintf(w, "%s\tnever\t-\t-\n", name)
-			continue
+		var last *time.Time
+		shown, statusText, exitText := "never", "-", "-"
+		if ok && js.LastRun != "" {
+			shown, statusText, exitText = js.LastRun, js.LastStatus, strconv.Itoa(js.LastExit)
+			if t, err := time.Parse(time.RFC3339, js.LastRun); err == nil {
+				local := t.Local()
+				shown = local.Format(time.RFC3339)
+				last = &local
+			}
 		}
-		t, err := time.Parse(time.RFC3339, js.LastRun)
-		shown := js.LastRun
-		if err == nil {
-			shown = t.Local().Format(time.RFC3339)
-		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", name, shown, js.LastStatus, strconv.Itoa(js.LastExit))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", name, shown, statusText, exitText, nextDueText(j, now, last))
 	}
 	_ = w.Flush()
 	return 0
+}
+
+func nextDueText(j manifest.Job, now time.Time, lastRun *time.Time) string {
+	if !j.Enabled {
+		return "disabled"
+	}
+	next := schedule.NextDue(j.Schedule, j.Window, now, lastRun)
+	if !next.After(now) {
+		return "now"
+	}
+	return next.Format("2006-01-02 15:04")
 }

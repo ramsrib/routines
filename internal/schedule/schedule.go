@@ -77,6 +77,55 @@ func clockMinute(value string) (int, error) {
 	return t.Hour()*60 + t.Minute(), nil
 }
 
+// NextDue returns the earliest instant at or after now when the job could
+// fire: the schedule's next period boundary after lastRun, clamped into the
+// window. Mirrors Due: NextDue(now) == now exactly when Due(now) is true.
+func NextDue(s Schedule, window *Window, now time.Time, lastRun *time.Time) time.Time {
+	candidate := now
+	if lastRun != nil {
+		switch s.Kind {
+		case Daily:
+			midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+			if !lastRun.Before(midnight) {
+				candidate = midnight.AddDate(0, 0, 1)
+			}
+		case Weekly:
+			daysBack := (int(now.Weekday()) - int(s.Weekday) + 7) % 7
+			occurrence := time.Date(now.Year(), now.Month(), now.Day()-daysBack, 0, 0, 0, 0, now.Location())
+			if !occurrence.After(*lastRun) {
+				occurrence = occurrence.AddDate(0, 0, 7)
+			}
+			if occurrence.After(now) {
+				candidate = occurrence
+			}
+		case Every:
+			if next := lastRun.Add(s.Interval); next.After(now) {
+				candidate = next
+			}
+		}
+	}
+	return clampToWindow(candidate, window)
+}
+
+// clampToWindow moves t forward to the nearest instant inside the window:
+// t itself when already inside, today's window start when before it, and
+// tomorrow's window start when past today's end.
+func clampToWindow(t time.Time, window *Window) time.Time {
+	if window == nil {
+		return t
+	}
+	minute := t.Hour()*60 + t.Minute()
+	day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+	switch {
+	case minute < window.StartMinute:
+		return day.Add(time.Duration(window.StartMinute) * time.Minute)
+	case minute >= window.EndMinute:
+		return day.AddDate(0, 0, 1).Add(time.Duration(window.StartMinute) * time.Minute)
+	default:
+		return t
+	}
+}
+
 func Due(s Schedule, window *Window, now time.Time, lastRun *time.Time) (bool, string) {
 	if window != nil {
 		minute := now.Hour()*60 + now.Minute()
