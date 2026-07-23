@@ -16,7 +16,7 @@ behind one small contract.
 ## Install
 
 ```bash
-go build -o ~/.local/bin/routines .
+make install        # builds to ~/.local/bin/routines (override with BIN=...)
 ```
 
 Then point a trigger at it (see [Trigger setup](#trigger-setup)).
