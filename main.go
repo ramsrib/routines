@@ -310,7 +310,7 @@ func status(path string) int {
 			shown, statusText, exitText = js.LastRun, js.LastStatus, strconv.Itoa(js.LastExit)
 			if t, err := time.Parse(time.RFC3339, js.LastRun); err == nil {
 				local := t.Local()
-				shown = local.Format(time.RFC3339)
+				shown = local.Format(statusTimeFormat)
 				last = &local
 			}
 		}
@@ -320,6 +320,10 @@ func status(path string) int {
 	return 0
 }
 
+// statusTimeFormat renders local time with an explicit zone so both status
+// columns read consistently (e.g. "2026-07-24 05:00 PDT").
+const statusTimeFormat = "2006-01-02 15:04 MST"
+
 func nextDueText(j manifest.Job, now time.Time, lastRun *time.Time) string {
 	if !j.Enabled {
 		return "disabled"
@@ -328,5 +332,5 @@ func nextDueText(j manifest.Job, now time.Time, lastRun *time.Time) string {
 	if !next.After(now) {
 		return "now"
 	}
-	return next.Format("2006-01-02 15:04")
+	return next.Format(statusTimeFormat)
 }
