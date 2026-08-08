@@ -17,6 +17,9 @@ import (
 	"github.com/ramsrib/routines/internal/state"
 )
 
+// version is stamped by the release build via -ldflags "-X main.version=".
+var version = "dev"
+
 func main() { os.Exit(runCLI(os.Args[1:])) }
 
 func runCLI(args []string) int {
@@ -32,12 +35,17 @@ func runCLI(args []string) int {
 	global := flag.NewFlagSet("routines", flag.ContinueOnError)
 	global.SetOutput(os.Stderr)
 	manifestPath := global.String("manifest", defaultManifest, "path to jobs manifest")
+	showVersion := global.Bool("version", false, "print version and exit")
 	global.Usage = usage
 	if err := global.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
+	}
+	if *showVersion {
+		fmt.Println("routines " + version)
+		return 0
 	}
 	args = global.Args()
 	if len(args) == 0 {
@@ -78,7 +86,11 @@ commands:
   list
   tick [--dry-run] [--trigger label]
   run <name> [--force]
-  status`)
+  status
+
+flags:
+  --manifest path   jobs manifest (default ~/.config/routines/jobs.toml)
+  --version         print version and exit`)
 }
 
 func load(path string) (*manifest.Manifest, int) {
