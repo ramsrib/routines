@@ -104,14 +104,14 @@ func list(path string) int {
 		return code
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tSCHEDULE\tWINDOW\tENABLED\tENTRYPOINT")
+	fmt.Fprintln(w, "NAME\tOWNER\tSCHEDULE\tWINDOW\tENABLED\tENTRYPOINT")
 	for _, name := range names(m) {
 		j := m.Jobs[name]
 		window := j.WindowText
 		if window == "" {
 			window = "-"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%t\t%s\n", name, j.ScheduleText, window, j.Enabled, j.Entrypoint)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%t\t%s\n", name, ownerText(j), j.ScheduleText, window, j.Enabled, j.Entrypoint)
 	}
 	_ = w.Flush()
 	return 0
@@ -300,7 +300,7 @@ func status(path string) int {
 	}
 	now := time.Now()
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tLAST RUN\tSTATUS\tEXIT\tNEXT DUE")
+	fmt.Fprintln(w, "NAME\tOWNER\tLAST RUN\tSTATUS\tEXIT\tNEXT DUE")
 	for _, name := range names(m) {
 		j := m.Jobs[name]
 		js, ok := st.Jobs[name]
@@ -314,7 +314,7 @@ func status(path string) int {
 				last = &local
 			}
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", name, shown, statusText, exitText, nextDueText(j, now, last))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", name, ownerText(j), shown, statusText, exitText, nextDueText(j, now, last))
 	}
 	_ = w.Flush()
 	return 0
@@ -323,6 +323,13 @@ func status(path string) int {
 // statusTimeFormat renders local time with an explicit zone so both status
 // columns read consistently (e.g. "2026-07-24 05:00 PDT").
 const statusTimeFormat = "2006-01-02 15:04 MST"
+
+func ownerText(j manifest.Job) string {
+	if j.Owner == "" {
+		return "-"
+	}
+	return j.Owner
+}
 
 func nextDueText(j manifest.Job, now time.Time, lastRun *time.Time) string {
 	if !j.Enabled {

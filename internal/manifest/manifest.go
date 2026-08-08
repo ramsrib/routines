@@ -12,6 +12,7 @@ import (
 )
 
 type rawJob struct {
+	Owner      string   `toml:"owner"`
 	Schedule   string   `toml:"schedule"`
 	Window     string   `toml:"window"`
 	CWD        string   `toml:"cwd"`
@@ -28,12 +29,12 @@ type rawManifest struct {
 }
 
 type Job struct {
-	Name, ScheduleText, WindowText, CWD, Entrypoint, Guard, Isolation string
-	Schedule                                                          schedule.Schedule
-	Window                                                            *schedule.Window
-	Timeout                                                           time.Duration
-	Requires                                                          []string
-	Enabled                                                           bool
+	Name, Owner, ScheduleText, WindowText, CWD, Entrypoint, Guard, Isolation string
+	Schedule                                                                 schedule.Schedule
+	Window                                                                   *schedule.Window
+	Timeout                                                                  time.Duration
+	Requires                                                                 []string
+	Enabled                                                                  bool
 }
 
 type Manifest struct {
@@ -115,7 +116,7 @@ func makeJob(name string, r rawJob, dir string) (Job, error) {
 	if r.Enabled != nil {
 		enabled = *r.Enabled
 	}
-	return Job{Name: name, ScheduleText: r.Schedule, WindowText: r.Window, CWD: filepath.Clean(cwd), Entrypoint: filepath.Clean(entry), Guard: r.Guard, Timeout: timeout, Isolation: isolation, Requires: r.Requires, Enabled: enabled, Schedule: s, Window: w}, nil
+	return Job{Name: name, Owner: r.Owner, ScheduleText: r.Schedule, WindowText: r.Window, CWD: filepath.Clean(cwd), Entrypoint: filepath.Clean(entry), Guard: r.Guard, Timeout: timeout, Isolation: isolation, Requires: r.Requires, Enabled: enabled, Schedule: s, Window: w}, nil
 }
 
 func expandHome(path string) string {

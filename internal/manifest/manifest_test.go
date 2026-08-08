@@ -38,6 +38,18 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestOwnerPassthrough(t *testing.T) {
+	dir := t.TempDir()
+	path := writeFixture(t, dir, "[jobs.example]\nowner='ops'\nschedule='daily'\nentrypoint='job'\n")
+	m, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Jobs["example"].Owner; got != "ops" {
+		t.Fatalf("owner=%q, want %q", got, "ops")
+	}
+}
+
 func TestLoadValidation(t *testing.T) {
 	tests := []struct{ name, extra string }{
 		{"bad schedule", "schedule='sometimes'\nentrypoint='job'"},

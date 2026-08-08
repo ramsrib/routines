@@ -1,6 +1,7 @@
 # Copy this file to ~/.config/routines/jobs.toml and uncomment jobs to use them.
 
 #[jobs.refresh-auth]
+#owner = "infra"
 #schedule = "daily"
 #window = "05:00-12:00"
 #cwd = "~"
@@ -11,6 +12,7 @@
 #enabled = true
 
 #[jobs.morning-report]
+#owner = "ops"
 #schedule = "weekly:monday"
 #window = "06:00-11:00"
 #cwd = "/path/to/workspace"

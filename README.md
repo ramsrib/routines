@@ -42,6 +42,7 @@ manifest's directory, so job scripts can live next to it in the repo.
 
 ```toml
 [jobs.refresh-auth]
+owner = "infra"                 # optional: project the job belongs to; shown in list/status, scheduler ignores
 schedule = "daily"              # daily | every:<Go duration> | weekly:<weekday>
 window = "05:00-12:00"          # optional: only fire inside this local-time window
 cwd = "~"                       # optional working dir (default: manifest dir)
