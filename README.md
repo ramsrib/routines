@@ -15,8 +15,16 @@ behind one small contract.
 
 ## Install
 
+Homebrew (macOS or Linux):
+
 ```bash
-make install        # builds to ~/.local/bin/routines (override with BIN=...)
+brew install ramsrib/tap/routines
+```
+
+Or from source, if you've cloned this repo to hack on it (requires Go):
+
+```bash
+make install        # builds to ~/.local/bin/routines (override with PREFIX=...)
 ```
 
 Then point a trigger at it (see [Trigger setup](#trigger-setup)).
@@ -25,7 +33,8 @@ Then point a trigger at it (see [Trigger setup](#trigger-setup)).
 
 ```bash
 mkdir -p ~/.config/routines
-cp jobs.toml.example ~/.config/routines/jobs.toml   # edit to taste
+curl -fsSL https://raw.githubusercontent.com/ramsrib/routines/main/jobs.toml.example \
+  -o ~/.config/routines/jobs.toml   # or cp jobs.toml.example from a clone; edit to taste
 
 routines list             # what's registered
 routines tick --dry-run   # what would run right now, and why/why not
