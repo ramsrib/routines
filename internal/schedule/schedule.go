@@ -88,15 +88,40 @@ func clockMinute(value string) (int, error) {
 func (s Schedule) NextPeriod(lastRun time.Time) time.Time {
 	switch s.Kind {
 	case Daily:
-		return time.Date(lastRun.Year(), lastRun.Month(), lastRun.Day()+1, 0, 0, 0, 0, lastRun.Location())
+		return startOfLocalDate(lastRun, 1)
 	case Weekly:
 		daysAhead := (int(s.Weekday) - int(lastRun.Weekday()) + 7) % 7
 		if daysAhead == 0 {
 			daysAhead = 7
 		}
-		return time.Date(lastRun.Year(), lastRun.Month(), lastRun.Day()+daysAhead, 0, 0, 0, 0, lastRun.Location())
+		return startOfLocalDate(lastRun, daysAhead)
 	default:
 		return lastRun.Add(s.Interval)
+	}
+}
+
+// startOfLocalDate finds the first instant of the target date after lastRun.
+// A clock change can skip or repeat midnight, or skip the entire date.
+func startOfLocalDate(lastRun time.Time, daysAhead int) time.Time {
+	year, month, day := lastRun.Date()
+	wallMidnight := time.Date(year, month, day+daysAhead, 0, 0, 0, 0, time.UTC)
+	for t := lastRun; ; {
+		_, offset := t.Zone()
+		candidate := wallMidnight.Add(-time.Duration(offset) * time.Second).In(t.Location())
+		if !candidate.After(t) {
+			return t
+		}
+		_, zoneEnd := t.ZoneBounds()
+		if !zoneEnd.IsZero() && zoneEnd.After(t) && !zoneEnd.After(candidate) {
+			t = zoneEnd
+			continue
+		}
+		_, candidateOffset := candidate.Zone()
+		if candidateOffset == offset {
+			return candidate
+		}
+		// ZoneBounds can return stale extrapolated bounds near year end.
+		t = nextMinute(t)
 	}
 }
 
@@ -129,17 +154,24 @@ func clampToWindow(t time.Time, window *Window) time.Time {
 	for !window.contains(t) {
 		minute := t.Hour()*60 + t.Minute()
 		untilStart := (window.StartMinute - minute + 24*60) % (24 * 60)
-		start := t.Add(time.Duration(untilStart)*time.Minute -
-			time.Duration(t.Second())*time.Second - time.Duration(t.Nanosecond()))
+		step := nextMinute(t)
+		start := step.Add(time.Duration(untilStart-1) * time.Minute)
 		// Recalculate at a clock change so a skipped or repeated hour
 		// cannot move a retry outside its local-time window.
 		_, zoneEnd := t.ZoneBounds()
-		if zoneEnd.IsZero() || zoneEnd.After(start) {
+		if !zoneEnd.IsZero() && zoneEnd.After(t) && !zoneEnd.After(start) {
+			t = zoneEnd
+		} else if window.contains(start) {
 			return start
+		} else {
+			t = step
 		}
-		t = zoneEnd
 	}
 	return t
+}
+
+func nextMinute(t time.Time) time.Time {
+	return t.Add(time.Minute - time.Duration(t.Second())*time.Second - time.Duration(t.Nanosecond()))
 }
 
 func (w *Window) contains(t time.Time) bool {

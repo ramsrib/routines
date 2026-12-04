@@ -82,10 +82,15 @@ For `every:` schedules, both the regular interval and the retry delay start
 again at the latest attempt's completion. A retry can run if its delay and
 window allow it before the regular interval elapses. Once the interval
 elapses, the next permitted run starts a new period, including when the two
-times tie. A manual run still bypasses the schedule and window. A failed
+times tie. For example, `every:1h` with `retries = 2` and the default
+`retry_after = "1h"` gets zero extra attempts because the regular run wins
+the tie.
+
+A manual run still bypasses the schedule and window. A failed
 manual run after a failure uses a retry slot if it belongs to the same period.
-When a manifest enables retries, manual runs and ticks share the dispatcher
-lock so they cannot overwrite each other's retry counts.
+Manual runs and ticks share one dispatcher lock per state directory, even
+when they use different manifests. A manual run exits with an error if
+another dispatcher holds that lock.
 
 ## The job contract
 

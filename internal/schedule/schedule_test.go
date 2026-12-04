@@ -1,9 +1,104 @@
 package schedule
 
 import (
+	"archive/zip"
+	"io/fs"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
+
+func TestCalendarBoundaryAtSkippedMidnight(t *testing.T) {
+	loc, err := time.LoadLocation("America/Santiago")
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := time.Date(2026, time.September, 5, 23, 0, 0, 0, loc)
+	want := time.Date(2026, time.September, 6, 1, 0, 0, 0, loc)
+	for _, spec := range []string{"daily", "weekly:sunday"} {
+		t.Run(spec, func(t *testing.T) {
+			s, err := Parse(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := last.Add(15 * time.Minute)
+			if due, _ := Due(s, nil, now, &last, Retry{}); due {
+				t.Errorf("due again on the same local date at %v", now)
+			}
+			if next, _ := NextDue(s, nil, now, &last, Retry{}); !next.Equal(want) {
+				t.Errorf("NextDue()=%v, want %v", next, want)
+			}
+			if due, _ := Due(s, nil, want, &last, Retry{}); !due {
+				t.Errorf("not due at the start of the next period, %v", want)
+			}
+		})
+	}
+}
+
+func TestNextPeriodAcrossDateChanges(t *testing.T) {
+	for _, tt := range []struct {
+		name, zone, spec, last, want string
+	}{
+		{"first of two midnights", "America/Havana", "daily", "2026-10-31T23:00:00-04:00", "2026-11-01T00:00:00-04:00"},
+		{"whole date skipped", "Pacific/Apia", "weekly:friday", "2011-12-29T23:00:00-10:00", "2011-12-31T00:00:00+14:00"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			loc, err := time.LoadLocation(tt.zone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			last, err := time.Parse(time.RFC3339, tt.last)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := time.Parse(time.RFC3339, tt.want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := Parse(tt.spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := s.NextPeriod(last.In(loc)); !got.Equal(want) {
+				t.Fatalf("NextPeriod()=%v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestWindowAfterLastZoneBoundOfLeapYear(t *testing.T) {
+	// Use Go's bundled data to exercise the extrapolated POSIX rules even
+	// where the system database publishes an explicit transition for 2040.
+	zones, err := zip.OpenReader(filepath.Join(runtime.GOROOT(), "lib", "time", "zoneinfo.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zones.Close()
+	name := "America/Los_Angeles"
+	data, err := fs.ReadFile(&zones.Reader, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, err := time.LoadLocationFromTZData(name, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	window, err := ParseWindow("07:00-09:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := time.Date(2040, time.December, 30, 8, 0, 0, 0, loc)
+	now := last.Add(15 * time.Minute)
+	want := time.Date(2040, time.December, 31, 7, 0, 0, 0, loc)
+	next, _ := NextDue(Schedule{Kind: Daily}, window, now, &last, Retry{})
+	if !next.Equal(want) {
+		t.Fatalf("NextDue()=%v, want %v", next, want)
+	}
+	if due, _ := Due(Schedule{Kind: Daily}, window, now, &last, Retry{}); due {
+		t.Fatal("job became due twice on the same day")
+	}
+}
 
 func TestDue(t *testing.T) {
 	loc := time.FixedZone("test", -7*60*60)

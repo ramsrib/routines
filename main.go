@@ -67,7 +67,7 @@ func runCLI(args []string) int {
 		}
 		return status(*manifestPath, os.Stdout)
 	case "tick":
-		return tick(*manifestPath, configDir, args[1:])
+		return tick(*manifestPath, configDir, args[1:], time.Now)
 	case "run":
 		return runOne(*manifestPath, configDir, args[1:])
 	case "help", "-h", "--help":
@@ -149,7 +149,7 @@ func list(path string, out io.Writer) int {
 	return 0
 }
 
-func tick(path, configDir string, args []string) int {
+func tick(path, configDir string, args []string, clock func() time.Time) int {
 	fs := flag.NewFlagSet("tick", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	dry := fs.Bool("dry-run", false, "print decisions only")
@@ -176,13 +176,13 @@ func tick(path, configDir string, args []string) int {
 		return 0
 	}
 	if !acquired {
-		fmt.Println("another tick is running")
+		fmt.Println("another dispatcher is running")
 		return 0
 	}
 	defer lock.Close()
 	statePath := filepath.Join(stateDir, "state.json")
 	st := readState(statePath)
-	now := time.Now()
+	now := clock()
 	fmt.Printf("tick %s (trigger=%s)\n", now.Format(time.RFC3339), *trigger)
 	changed := false
 	for _, name := range names(m) {
@@ -197,11 +197,9 @@ func tick(path, configDir string, args []string) int {
 			fmt.Fprintf(os.Stderr, "warning: job %q state: %v\n", name, parseErr)
 			last = nil
 		}
-		runAt := now
-		if j.Retries > 0 {
-			runAt = time.Now()
-		}
-		due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, retryPolicy(j, js))
+		policy := retryPolicy(j, js)
+		runAt := clock()
+		due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, policy)
 		if !due {
 			fmt.Printf("%s: skip (%s)\n", name, reason)
 			continue
@@ -214,6 +212,11 @@ func tick(path, configDir string, args []string) int {
 			fmt.Printf("%s: skip (guard)\n", name)
 			st.Jobs[name] = guardSkip(js, runAt)
 			changed = true
+			continue
+		}
+		runAt = clock()
+		if due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, policy); !due {
+			fmt.Printf("%s: skip (%s)\n", name, reason)
 			continue
 		}
 		fmt.Printf("%s: run\n", name)
@@ -259,18 +262,17 @@ func runOne(path, configDir string, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if hasRetries(m) {
-		lock, acquired, err := state.TryLock(stateDir)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		if !acquired {
-			fmt.Fprintln(os.Stderr, "another dispatcher is running")
-			return 1
-		}
-		defer lock.Close()
+	// Lock the entire state update across all manifests in this directory.
+	lock, acquired, err := state.TryLock(stateDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
+	if !acquired {
+		fmt.Fprintln(os.Stderr, "another dispatcher is running")
+		return 1
+	}
+	defer lock.Close()
 	statePath := filepath.Join(stateDir, "state.json")
 	if !*force && !runner.Guard(j) {
 		fmt.Printf("%s: skip (guard)\n", name)
@@ -397,7 +399,7 @@ func status(path string, out io.Writer) int {
 // statusTimeFormat renders local time with an explicit zone so both status
 // columns read consistently (e.g. "2026-07-24 05:00 PDT").
 const statusTimeFormat = "2006-01-02 15:04 MST"
-const retryTimeFormat = "2006-01-02 15:04:05.999999999 MST"
+const retryTimeFormat = "2006-01-02 15:04:05 MST"
 
 func ownerText(j manifest.Job) string {
 	if j.Owner == "" {

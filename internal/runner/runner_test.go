@@ -1,9 +1,14 @@
 package runner
 
 import (
+	"bufio"
+	"bytes"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -33,15 +38,6 @@ while :; do sleep 1; done
 			wantLog:  []string{"ignoring-term"},
 			wantKill: true,
 		},
-		{
-			name: "child ignores term after entrypoint exits",
-			script: `trap 'echo parent-exited; exit 0' TERM
-(trap '' TERM; echo child-ready; while :; do sleep 1; done) &
-wait
-`,
-			wantLog:  []string{"child-ready", "parent-exited"},
-			wantKill: true,
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -52,7 +48,7 @@ wait
 			}
 			job := manifest.Job{
 				Name: "job", Entrypoint: entry, CWD: dir,
-				Timeout: 300 * time.Millisecond, Grace: 150 * time.Millisecond,
+				Timeout: 300 * time.Millisecond, Grace: 500 * time.Millisecond,
 			}
 			started := time.Now()
 			result, err := Run(job, "manual", dir, dir, started)
@@ -73,11 +69,83 @@ wait
 					t.Errorf("log missing %q:\n%s", msg, log)
 				}
 			}
-			if tt.wantKill && result.Completed.Sub(started) < job.Timeout+job.Grace {
-				t.Errorf("killed process group before grace elapsed: %v", result.Completed.Sub(started))
+			elapsed := result.Completed.Sub(started)
+			if (elapsed >= job.Timeout+job.Grace) != tt.wantKill {
+				t.Errorf("completed in %v with timeout %v and grace %v, want SIGKILL=%v", elapsed, job.Timeout, job.Grace, tt.wantKill)
 			}
 		})
 	}
+}
+
+func TestTerminateGroupWithChild(t *testing.T) {
+	for _, tt := range []struct {
+		name, trap string
+		wantKill   bool
+	}{
+		{"child finishes cleanup after entrypoint exits", "trap 'sleep 0.1; exit 0' TERM", false},
+		{"child ignores term after entrypoint exits", "trap '' TERM", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			leader, leaderDone := startGroupMember(t, "trap 'exit 0' TERM", 0)
+			// The test owns and reaps the child so these assertions work
+			// even when the system's init does not reap orphaned zombies.
+			child, childDone := startGroupMember(t, tt.trap, leader.Pid)
+			const grace = 600 * time.Millisecond
+			var log bytes.Buffer
+			started := time.Now()
+			terminateGroup(leader.Pid, grace, leaderDone, &log)
+			elapsed := time.Since(started)
+			if (elapsed >= grace) != tt.wantKill {
+				t.Errorf("elapsed %v with grace %v, want SIGKILL=%v", elapsed, grace, tt.wantKill)
+			}
+			if !strings.Contains(log.String(), "sent SIGTERM") ||
+				strings.Contains(log.String(), "sent SIGKILL") != tt.wantKill {
+				t.Errorf("unexpected signals in log:\n%s", &log)
+			}
+			select {
+			case err := <-childDone:
+				var exit *exec.ExitError
+				if tt.wantKill {
+					if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+						t.Errorf("child exited with %v, want SIGKILL", err)
+					}
+				} else if err != nil {
+					t.Errorf("child cleanup exited with %v", err)
+				}
+				if err := syscall.Kill(child.Pid, 0); err != syscall.ESRCH {
+					t.Errorf("reaped child PID %d still exists or could not be checked: %v", child.Pid, err)
+				}
+			case <-time.After(time.Second):
+				t.Error("child survived timeout handling")
+			}
+		})
+	}
+}
+
+func startGroupMember(t *testing.T, trap string, pgid int) (*os.Process, <-chan error) {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", trap+"\nprintf 'ready\\n'\nread -r unused")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: pgid}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stdin.Close() })
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill() })
+	ready, err := bufio.NewReader(stdout).ReadString('\n')
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	if err != nil || ready != "ready\n" {
+		t.Fatalf("group member did not start: %q, %v", ready, err)
+	}
+	return cmd.Process, done
 }
 
 func TestPrune(t *testing.T) {

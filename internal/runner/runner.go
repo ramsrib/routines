@@ -49,7 +49,7 @@ func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (
 		return Result{}, err
 	}
 	logPath := filepath.Join(logDir, stamp+".log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_APPEND, 0600)
 	if err != nil {
 		return Result{}, err
 	}
@@ -94,13 +94,18 @@ func terminateGroup(pgid int, grace time.Duration, done <-chan error, log io.Wri
 
 	select {
 	case <-done:
-		// The entrypoint can exit before its children. Give the rest of the
-		// process group the remaining grace period before escalating.
-		if syscall.Kill(-pgid, 0) == syscall.ESRCH {
-			return
+		// The entrypoint can exit before its children. Check for an empty
+		// group throughout the remaining grace period.
+		check := time.NewTicker(25 * time.Millisecond)
+		defer check.Stop()
+		for syscall.Kill(-pgid, 0) != syscall.ESRCH {
+			select {
+			case <-check.C:
+			case <-timer.C:
+				signalGroup(pgid, syscall.SIGKILL, "SIGKILL", log)
+				return
+			}
 		}
-		<-timer.C
-		signalGroup(pgid, syscall.SIGKILL, "SIGKILL", log)
 	case <-timer.C:
 		signalGroup(pgid, syscall.SIGKILL, "SIGKILL", log)
 		<-done
