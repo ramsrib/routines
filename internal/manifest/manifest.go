@@ -19,6 +19,9 @@ type rawJob struct {
 	Entrypoint string   `toml:"entrypoint"`
 	Guard      string   `toml:"guard"`
 	Timeout    string   `toml:"timeout"`
+	Grace      *string  `toml:"grace"`
+	Retries    int      `toml:"retries"`
+	RetryAfter *string  `toml:"retry_after"`
 	Isolation  string   `toml:"isolation"`
 	Requires   []string `toml:"requires"`
 	Enabled    *bool    `toml:"enabled"`
@@ -33,6 +36,8 @@ type Job struct {
 	Schedule                                                                 schedule.Schedule
 	Window                                                                   *schedule.Window
 	Timeout                                                                  time.Duration
+	Grace, RetryAfter                                                        time.Duration
+	Retries                                                                  int
 	Requires                                                                 []string
 	Enabled                                                                  bool
 }
@@ -82,6 +87,17 @@ func makeJob(name string, r rawJob, dir string) (Job, error) {
 			return Job{}, fmt.Errorf("invalid timeout %q", r.Timeout)
 		}
 	}
+	grace, err := duration(r.Grace, "grace", 10*time.Second)
+	if err != nil {
+		return Job{}, err
+	}
+	if r.Retries < 0 {
+		return Job{}, fmt.Errorf("invalid retries %d: must be non-negative", r.Retries)
+	}
+	retryAfter, err := duration(r.RetryAfter, "retry_after", time.Hour)
+	if err != nil {
+		return Job{}, err
+	}
 	isolation := r.Isolation
 	if isolation == "" {
 		isolation = "host"
@@ -116,7 +132,23 @@ func makeJob(name string, r rawJob, dir string) (Job, error) {
 	if r.Enabled != nil {
 		enabled = *r.Enabled
 	}
-	return Job{Name: name, Owner: r.Owner, ScheduleText: r.Schedule, WindowText: r.Window, CWD: filepath.Clean(cwd), Entrypoint: filepath.Clean(entry), Guard: r.Guard, Timeout: timeout, Isolation: isolation, Requires: r.Requires, Enabled: enabled, Schedule: s, Window: w}, nil
+	return Job{
+		Name: name, Owner: r.Owner, ScheduleText: r.Schedule, WindowText: r.Window,
+		CWD: filepath.Clean(cwd), Entrypoint: filepath.Clean(entry), Guard: r.Guard,
+		Timeout: timeout, Grace: grace, Retries: r.Retries, RetryAfter: retryAfter,
+		Isolation: isolation, Requires: r.Requires, Enabled: enabled, Schedule: s, Window: w,
+	}, nil
+}
+
+func duration(value *string, field string, fallback time.Duration) (time.Duration, error) {
+	if value == nil {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(*value)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid %s %q: must be a positive duration", field, *value)
+	}
+	return d, nil
 }
 
 func expandHome(path string) string {

@@ -58,10 +58,34 @@ cwd = "~"                       # optional working dir (default: manifest dir)
 entrypoint = "jobs/refresh-auth"  # executable; relative to the manifest dir
 guard = ""                      # optional `sh -c` command; non-zero exit → skip, retry next tick
 timeout = "5m"                  # default 10m
+grace = "15s"                   # time to clean up after SIGTERM (default 10s)
+retries = 2                     # extra attempts per period after a failure (default 0)
+retry_after = "30m"             # minimum delay after a failed attempt (default 1h)
 isolation = "host"              # host | podman | remote:<alias> — hint for the job, scheduler ignores
 requires = []                   # documented needs, e.g. ["gui", "keychain"]; scheduler ignores
 enabled = true
 ```
+
+`grace` and `retry_after` accept positive Go durations. At timeout, the
+dispatcher sends SIGTERM to the job's process group and sends SIGKILL after
+`grace` if processes remain. The log records the signals sent, and the result
+is `timeout` with exit code 124 even if cleanup succeeds.
+
+With `retries` enabled, a failed or timed-out job can run again on the first
+tick at or after `retry_after` from completion, within its window and before
+the next period starts. A guard skip leaves the retry pending without using
+an attempt. `routines status` and `routines list` show when a pending retry
+can run. A success or a new period resets the retry budget. Daily and weekly
+attempts belong to the calendar period in which they complete.
+
+For `every:` schedules, both the regular interval and the retry delay start
+again at the latest attempt's completion. A retry can run if its delay and
+window allow it before the regular interval elapses. Once the interval
+elapses, the next permitted run starts a new period, including when the two
+times tie. A manual run still bypasses the schedule and window. A failed
+manual run after a failure uses a retry slot if it belongs to the same period.
+When a manifest enables retries, manual runs and ticks share the dispatcher
+lock so they cannot overwrite each other's retry counts.
 
 ## The job contract
 

@@ -33,6 +33,9 @@ func Guard(job manifest.Job) bool {
 
 func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (Result, error) {
 	stamp := now.Format("2006-01-02T15-04-05")
+	if job.Retries > 0 {
+		stamp = now.Format("2006-01-02T15-04-05.000000000")
+	}
 	logDir := filepath.Join(configDir, "logs", job.Name)
 	scratchBase := filepath.Join(stateDir, "scratch", job.Name)
 	if err := os.MkdirAll(logDir, 0700); err != nil {
@@ -64,27 +67,55 @@ func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	var runErr error
+	result := Result{Status: "ok"}
 	select {
-	case runErr = <-done:
-	case <-ctx.Done():
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		<-done
-		prune(logDir, 10, false)
-		prune(scratchBase, 10, true)
-		return Result{Status: "timeout", ExitCode: 124, Completed: time.Now()}, nil
-	}
-	result := Result{Status: "ok", ExitCode: 0, Completed: time.Now()}
-	if runErr != nil {
-		result.Status = "fail"
-		result.ExitCode = 1
-		if ee, ok := runErr.(*exec.ExitError); ok {
-			result.ExitCode = ee.ExitCode()
+	case runErr := <-done:
+		if runErr != nil {
+			result.Status = "fail"
+			result.ExitCode = 1
+			if ee, ok := runErr.(*exec.ExitError); ok {
+				result.ExitCode = ee.ExitCode()
+			}
 		}
+	case <-ctx.Done():
+		terminateGroup(cmd.Process.Pid, job.Grace, done, logFile)
+		result.Status, result.ExitCode = "timeout", 124
 	}
+	result.Completed = time.Now()
 	prune(logDir, 10, false)
 	prune(scratchBase, 10, true)
 	return result, nil
+}
+
+func terminateGroup(pgid int, grace time.Duration, done <-chan error, log io.Writer) {
+	signalGroup(pgid, syscall.SIGTERM, "SIGTERM", log)
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		// The entrypoint can exit before its children. Give the rest of the
+		// process group the remaining grace period before escalating.
+		if syscall.Kill(-pgid, 0) == syscall.ESRCH {
+			return
+		}
+		<-timer.C
+		signalGroup(pgid, syscall.SIGKILL, "SIGKILL", log)
+	case <-timer.C:
+		signalGroup(pgid, syscall.SIGKILL, "SIGKILL", log)
+		<-done
+	}
+}
+
+func signalGroup(pgid int, sig syscall.Signal, name string, log io.Writer) {
+	switch err := syscall.Kill(-pgid, sig); err {
+	case nil:
+		fmt.Fprintf(log, "\nroutines: sent %s to process group %d\n", name, pgid)
+	case syscall.ESRCH:
+		// The process group has already exited.
+	default:
+		fmt.Fprintf(log, "\nroutines: sending %s to process group %d: %v\n", name, pgid, err)
+	}
 }
 
 func prune(dir string, keep int, dirs bool) {

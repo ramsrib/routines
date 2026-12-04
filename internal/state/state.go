@@ -15,7 +15,16 @@ type JobState struct {
 	LastStatus    string `json:"last_status,omitempty"`
 	LastExit      int    `json:"last_exit"`
 	LastGuardSkip string `json:"last_guard_skip,omitempty"`
+	RetryCount    int    `json:"retry_count,omitempty"`
 }
+
+func (s JobState) LastRunFailed() bool {
+	// A guard skip replaces the displayed status while preserving the last
+	// attempt's exit code. This also works for state written by older versions.
+	return s.LastStatus == "fail" || s.LastStatus == "timeout" ||
+		(s.LastStatus == "guard-skip" && s.LastExit != 0)
+}
+
 type State struct {
 	Jobs map[string]JobState `json:"jobs"`
 }

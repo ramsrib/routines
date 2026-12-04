@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -58,13 +59,13 @@ func runCLI(args []string) int {
 			usage()
 			return 2
 		}
-		return list(*manifestPath)
+		return list(*manifestPath, os.Stdout)
 	case "status":
 		if len(args) != 1 {
 			usage()
 			return 2
 		}
-		return status(*manifestPath)
+		return status(*manifestPath, os.Stdout)
 	case "tick":
 		return tick(*manifestPath, configDir, args[1:])
 	case "run":
@@ -110,20 +111,39 @@ func names(m *manifest.Manifest) []string {
 	return out
 }
 
-func list(path string) int {
+func list(path string, out io.Writer) int {
 	m, code := load(path)
 	if code != 0 {
 		return code
 	}
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tOWNER\tSCHEDULE\tWINDOW\tENABLED\tENTRYPOINT")
+	header := "NAME\tOWNER\tSCHEDULE\tWINDOW\tENABLED\tENTRYPOINT"
+	showRetries := hasRetries(m)
+	var st state.State
+	if showRetries {
+		stateDir, err := state.Dir()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		st = readState(filepath.Join(stateDir, "state.json"))
+		header += "\tNEXT RETRY"
+	}
+	now := time.Now()
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, header)
 	for _, name := range names(m) {
 		j := m.Jobs[name]
 		window := j.WindowText
 		if window == "" {
 			window = "-"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%t\t%s\n", name, ownerText(j), j.ScheduleText, window, j.Enabled, j.Entrypoint)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%t\t%s", name, ownerText(j), j.ScheduleText, window, j.Enabled, j.Entrypoint)
+		if showRetries {
+			js := st.Jobs[name]
+			last, _ := state.ParseRun(js.LastRun)
+			fmt.Fprintf(w, "\t%s", nextDueText(j, now, last, js, true))
+		}
+		fmt.Fprintln(w)
 	}
 	_ = w.Flush()
 	return 0
@@ -161,10 +181,7 @@ func tick(path, configDir string, args []string) int {
 	}
 	defer lock.Close()
 	statePath := filepath.Join(stateDir, "state.json")
-	st, err := state.Load(statePath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: state unreadable; treating as empty: %v\n", err)
-	}
+	st := readState(statePath)
 	now := time.Now()
 	fmt.Printf("tick %s (trigger=%s)\n", now.Format(time.RFC3339), *trigger)
 	changed := false
@@ -180,7 +197,11 @@ func tick(path, configDir string, args []string) int {
 			fmt.Fprintf(os.Stderr, "warning: job %q state: %v\n", name, parseErr)
 			last = nil
 		}
-		due, reason := schedule.Due(j.Schedule, j.Window, now, last)
+		runAt := now
+		if j.Retries > 0 {
+			runAt = time.Now()
+		}
+		due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, retryPolicy(j, js))
 		if !due {
 			fmt.Printf("%s: skip (%s)\n", name, reason)
 			continue
@@ -191,22 +212,17 @@ func tick(path, configDir string, args []string) int {
 		}
 		if !runner.Guard(j) {
 			fmt.Printf("%s: skip (guard)\n", name)
-			js.LastStatus = "guard-skip"
-			js.LastGuardSkip = now.Format(time.RFC3339)
-			st.Jobs[name] = js
+			st.Jobs[name] = guardSkip(js, runAt)
 			changed = true
 			continue
 		}
 		fmt.Printf("%s: run\n", name)
-		result, runErr := runner.Run(j, *trigger, configDir, stateDir, now)
+		result, runErr := runner.Run(j, *trigger, configDir, stateDir, runAt)
 		if runErr != nil {
 			fmt.Fprintf(os.Stderr, "job %q: %v\n", name, runErr)
 		}
 		normalizeFailure(&result)
-		js.LastRun = result.Completed.Format(time.RFC3339)
-		js.LastStatus = result.Status
-		js.LastExit = result.ExitCode
-		st.Jobs[name] = js
+		st.Jobs[name] = recordRun(j, js, result, runAt, last)
 		changed = true
 	}
 	if changed {
@@ -243,17 +259,23 @@ func runOne(path, configDir string, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	if hasRetries(m) {
+		lock, acquired, err := state.TryLock(stateDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if !acquired {
+			fmt.Fprintln(os.Stderr, "another dispatcher is running")
+			return 1
+		}
+		defer lock.Close()
+	}
+	statePath := filepath.Join(stateDir, "state.json")
 	if !*force && !runner.Guard(j) {
 		fmt.Printf("%s: skip (guard)\n", name)
-		statePath := filepath.Join(stateDir, "state.json")
-		st, loadErr := state.Load(statePath)
-		if loadErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: state unreadable; treating as empty: %v\n", loadErr)
-		}
-		js := st.Jobs[name]
-		js.LastStatus = "guard-skip"
-		js.LastGuardSkip = time.Now().Format(time.RFC3339)
-		st.Jobs[name] = js
+		st := readState(statePath)
+		st.Jobs[name] = guardSkip(st.Jobs[name], time.Now())
 		if saveErr := state.Save(statePath, st); saveErr != nil {
 			fmt.Fprintf(os.Stderr, "state save: %v\n", saveErr)
 		}
@@ -265,16 +287,10 @@ func runOne(path, configDir string, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 	}
 	normalizeFailure(&result)
-	statePath := filepath.Join(stateDir, "state.json")
-	st, loadErr := state.Load(statePath)
-	if loadErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: state unreadable; treating as empty: %v\n", loadErr)
-	}
+	st := readState(statePath)
 	js := st.Jobs[name]
-	js.LastRun = result.Completed.Format(time.RFC3339)
-	js.LastStatus = result.Status
-	js.LastExit = result.ExitCode
-	st.Jobs[name] = js
+	last, _ := state.ParseRun(js.LastRun)
+	st.Jobs[name] = recordRun(j, js, result, now, last)
 	if saveErr := state.Save(statePath, st); saveErr != nil {
 		fmt.Fprintf(os.Stderr, "state save: %v\n", saveErr)
 	}
@@ -288,6 +304,55 @@ func runOne(path, configDir string, args []string) int {
 	return result.ExitCode
 }
 
+func hasRetries(m *manifest.Manifest) bool {
+	for _, j := range m.Jobs {
+		if j.Retries > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func readState(path string) state.State {
+	st, err := state.Load(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: state unreadable; treating as empty: %v\n", err)
+	}
+	return st
+}
+
+func retryPolicy(j manifest.Job, js state.JobState) schedule.Retry {
+	return schedule.Retry{Limit: j.Retries, Count: js.RetryCount, After: j.RetryAfter, Failed: js.LastRunFailed()}
+}
+
+func guardSkip(js state.JobState, now time.Time) state.JobState {
+	js.LastStatus = "guard-skip"
+	js.LastGuardSkip = now.Format(time.RFC3339)
+	return js
+}
+
+func recordRun(j manifest.Job, js state.JobState, result runner.Result, started time.Time, last *time.Time) state.JobState {
+	count := 0
+	if j.Retries > 0 && result.Status != "ok" && last != nil && js.LastRunFailed() {
+		boundary := j.Schedule.NextPeriod(last.In(started.Location()))
+		// Calendar runs belong to the period in which they complete. For
+		// every: schedules, starting on time qualifies the attempt as a retry.
+		if started.Before(boundary) && (j.Schedule.Kind == schedule.Every || result.Completed.Before(boundary)) {
+			count = js.RetryCount
+			if count < j.Retries {
+				count++
+			}
+		}
+	}
+	format := time.RFC3339
+	if j.Retries > 0 {
+		format = time.RFC3339Nano
+	}
+	js.LastRun, js.LastStatus, js.LastExit = result.Completed.Format(format), result.Status, result.ExitCode
+	js.RetryCount = count
+	return js
+}
+
 func normalizeFailure(result *runner.Result) {
 	if result.Completed.IsZero() {
 		result.Completed = time.Now()
@@ -296,7 +361,7 @@ func normalizeFailure(result *runner.Result) {
 	}
 }
 
-func status(path string) int {
+func status(path string, out io.Writer) int {
 	m, code := load(path)
 	if code != 0 {
 		return code
@@ -306,12 +371,9 @@ func status(path string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	st, err := state.Load(filepath.Join(stateDir, "state.json"))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: state unreadable; treating as empty: %v\n", err)
-	}
+	st := readState(filepath.Join(stateDir, "state.json"))
 	now := time.Now()
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "NAME\tOWNER\tLAST RUN\tSTATUS\tEXIT\tNEXT DUE")
 	for _, name := range names(m) {
 		j := m.Jobs[name]
@@ -326,7 +388,7 @@ func status(path string) int {
 				last = &local
 			}
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", name, ownerText(j), shown, statusText, exitText, nextDueText(j, now, last))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", name, ownerText(j), shown, statusText, exitText, nextDueText(j, now, last, js, false))
 	}
 	_ = w.Flush()
 	return 0
@@ -335,6 +397,7 @@ func status(path string) int {
 // statusTimeFormat renders local time with an explicit zone so both status
 // columns read consistently (e.g. "2026-07-24 05:00 PDT").
 const statusTimeFormat = "2006-01-02 15:04 MST"
+const retryTimeFormat = "2006-01-02 15:04:05.999999999 MST"
 
 func ownerText(j manifest.Job) string {
 	if j.Owner == "" {
@@ -343,11 +406,23 @@ func ownerText(j manifest.Job) string {
 	return j.Owner
 }
 
-func nextDueText(j manifest.Job, now time.Time, lastRun *time.Time) string {
+func nextDueText(j manifest.Job, now time.Time, lastRun *time.Time, js state.JobState, onlyRetry bool) string {
 	if !j.Enabled {
+		if onlyRetry {
+			return "-"
+		}
 		return "disabled"
 	}
-	next := schedule.NextDue(j.Schedule, j.Window, now, lastRun)
+	next, retry := schedule.NextDue(j.Schedule, j.Window, now, lastRun, retryPolicy(j, js))
+	if onlyRetry && !retry {
+		return "-"
+	}
+	if retry {
+		if !next.After(now) {
+			return "now (retry)"
+		}
+		return next.Format(retryTimeFormat) + " (retry)"
+	}
 	if !next.After(now) {
 		return "now"
 	}
