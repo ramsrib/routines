@@ -195,6 +195,66 @@ entrypoint = "ok"
 	}
 }
 
+func TestDispatchInitialStateRead(t *testing.T) {
+	for _, tt := range []struct {
+		name, state, events string
+		args                []string
+		calls, exit         int
+	}{
+		{"tick with unreadable state", "unreadable", "", []string{"tick"}, 2, 1},
+		{"manual run with invalid state", "invalid", "", []string{"run", "a"}, 1, 1},
+		{"tick with missing state", "", "guard a\nrun a\nguard b\nrun b\n", []string{"tick"}, 1, 0},
+		{"manual run with missing state", "", "guard a\nrun a\n", []string{"run", "a"}, 1, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.state == "unreadable" && os.Geteuid() == 0 {
+				t.Skip("root can read files without permission bits")
+			}
+			dir := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+			t.Setenv("XDG_STATE_HOME", dir)
+			stateDir := filepath.Join(dir, "routines")
+			if err := os.MkdirAll(stateDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			statePath := filepath.Join(stateDir, "state.json")
+			switch tt.state {
+			case "unreadable":
+				contents := `{"jobs":{"a":{"last_run":"` + time.Now().Format(time.RFC3339) + `","last_status":"ok","last_exit":0}}}`
+				if err := os.WriteFile(statePath, []byte(contents), 0000); err != nil {
+					t.Fatal(err)
+				}
+			case "invalid":
+				writeTestFile(t, statePath, "invalid JSON")
+			}
+			path := filepath.Join(dir, "jobs.toml")
+			writeTestFile(t, path, `[jobs.a]
+schedule = "daily"
+guard = "echo guard a >> events"
+entrypoint = "job"
+
+[jobs.b]
+schedule = "daily"
+guard = "echo guard b >> events"
+entrypoint = "job"
+`)
+			writeTestFile(t, filepath.Join(dir, "job"), "#!/bin/sh\nprintf 'run %s\\n' \"$ROUTINE_NAME\" >> events\n")
+			for range tt.calls {
+				if code := runCLI(append([]string{"--manifest", path}, tt.args...)); code != tt.exit {
+					t.Errorf("dispatch exited %d, want %d", code, tt.exit)
+				}
+			}
+			events, err := os.ReadFile(filepath.Join(dir, "events"))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if string(events) != tt.events {
+				t.Errorf("dispatch performed %q, want %q", events, tt.events)
+			}
+		})
+	}
+}
+
 func TestStateMergeReadFailure(t *testing.T) {
 	for _, tt := range []struct {
 		name, command string

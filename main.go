@@ -210,7 +210,11 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 		defer lock.Close()
 	}
 
-	js := readState(filepath.Join(stateDir, "state.json")).Jobs[j.Name]
+	st, err := state.Load(filepath.Join(stateDir, "state.json"))
+	if err != nil {
+		return fmt.Errorf("state read: %w", err)
+	}
+	js := st.Jobs[j.Name]
 	last, err := state.ParseRun(js.LastRun)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: job %q state: %v\n", j.Name, err)
@@ -284,7 +288,12 @@ func runOne(path, configDir string, args []string) int {
 		return 1
 	}
 	defer lock.Close()
-	js := readState(filepath.Join(stateDir, "state.json")).Jobs[name]
+	st, err := state.Load(filepath.Join(stateDir, "state.json"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "state read: %v\n", err)
+		return 1
+	}
+	js := st.Jobs[name]
 	if !*force && !runner.Guard(j) {
 		fmt.Printf("%s: skip (guard)\n", name)
 		if err := saveJob(stateDir, name, guardSkip(js, time.Now())); err != nil {
