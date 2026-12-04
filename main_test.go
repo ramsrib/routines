@@ -195,6 +195,80 @@ entrypoint = "ok"
 	}
 }
 
+func TestStateMergeReadFailure(t *testing.T) {
+	for _, tt := range []struct {
+		name, command string
+		unreadable    bool
+		guardSkip     bool
+	}{
+		{"manual run with unreadable state", "run", true, false},
+		{"tick with invalid state", "tick", false, false},
+		{"manual guard skip with invalid state", "run", false, true},
+		{"tick guard skip with invalid state", "tick", false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.unreadable && os.Geteuid() == 0 {
+				t.Skip("root can read files without permission bits")
+			}
+			dir := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+			t.Setenv("XDG_STATE_HOME", dir)
+			stateDir := filepath.Join(dir, "routines")
+			statePath := filepath.Join(stateDir, "state.json")
+			t.Setenv("ROUTINES_TEST_STATE", statePath)
+			if err := os.MkdirAll(stateDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			original := []byte(`{"jobs":{"other":{"last_run":"2026-07-20T10:00:00Z","last_status":"ok","last_exit":0}}}`)
+			if err := os.WriteFile(statePath, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			want := original
+			change := "chmod 000 \"$ROUTINES_TEST_STATE\""
+			if !tt.unreadable {
+				want = append([]byte("invalid "), original...)
+				change = "{ printf 'invalid '; cat \"$ROUTINES_TEST_STATE\"; } > changed_state\nmv changed_state \"$ROUTINES_TEST_STATE\""
+			}
+			path := filepath.Join(dir, "jobs.toml")
+			body := "[jobs.example]\nschedule = 'daily'\nentrypoint = 'job'\n"
+			script := "#!/bin/sh\nset -e\n" + change + "\n"
+			if tt.guardSkip {
+				body += "guard = './change_state'\n"
+				writeTestFile(t, filepath.Join(dir, "change_state"), script+"exit 1\n")
+				script = "#!/bin/sh\nexit 0\n"
+			}
+			writeTestFile(t, path, body)
+			writeTestFile(t, filepath.Join(dir, "job"), script)
+			args := []string{"--manifest", path, tt.command}
+			if tt.command == "run" {
+				args = append(args, "example")
+			}
+			if code := runCLI(args); code == 0 {
+				t.Error("dispatch succeeded despite a read failure during state merge")
+			}
+			if tt.unreadable {
+				info, err := os.Stat(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().Perm() != 0 {
+					t.Errorf("state file was replaced with mode %o", info.Mode().Perm())
+				}
+				if err := os.Chmod(statePath, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Errorf("state changed during a failed merge: got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestRetryLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
