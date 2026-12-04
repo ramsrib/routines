@@ -170,70 +170,80 @@ func tick(path, configDir string, args []string, clock func() time.Time) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 0
 	}
-	lock, acquired, err := state.TryLock(stateDir)
+	lock, acquired, err := state.TryTickLock(stateDir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 0
 	}
 	if !acquired {
-		fmt.Println("another dispatcher is running")
+		fmt.Println("another tick is running")
 		return 0
 	}
 	defer lock.Close()
-	statePath := filepath.Join(stateDir, "state.json")
-	st := readState(statePath)
 	now := clock()
 	fmt.Printf("tick %s (trigger=%s)\n", now.Format(time.RFC3339), *trigger)
-	changed := false
 	for _, name := range names(m) {
 		j := m.Jobs[name]
 		if !j.Enabled {
 			fmt.Printf("%s: skip (disabled)\n", name)
 			continue
 		}
-		js := st.Jobs[name]
-		last, parseErr := state.ParseRun(js.LastRun)
-		if parseErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: job %q state: %v\n", name, parseErr)
-			last = nil
-		}
-		policy := retryPolicy(j, js)
-		runAt := clock()
-		due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, policy)
-		if !due {
-			fmt.Printf("%s: skip (%s)\n", name, reason)
-			continue
-		}
-		if *dry {
-			fmt.Printf("%s: run\n", name)
-			continue
-		}
-		if !runner.Guard(j) {
-			fmt.Printf("%s: skip (guard)\n", name)
-			st.Jobs[name] = guardSkip(js, runAt)
-			changed = true
-			continue
-		}
-		runAt = clock()
-		if due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, policy); !due {
-			fmt.Printf("%s: skip (%s)\n", name, reason)
-			continue
-		}
-		fmt.Printf("%s: run\n", name)
-		result, runErr := runner.Run(j, *trigger, configDir, stateDir, runAt)
-		if runErr != nil {
-			fmt.Fprintf(os.Stderr, "job %q: %v\n", name, runErr)
-		}
-		normalizeFailure(&result)
-		st.Jobs[name] = recordRun(j, js, result, runAt, last)
-		changed = true
-	}
-	if changed {
-		if err := state.Save(statePath, st); err != nil {
-			fmt.Fprintf(os.Stderr, "state save: %v\n", err)
-		}
+		tickJob(j, *trigger, configDir, stateDir, now, clock, *dry)
 	}
 	return 0
+}
+
+func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time.Time, clock func() time.Time, dry bool) {
+	if !dry {
+		lock, acquired, err := state.TryJobLock(stateDir, j.Name)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "job %q lock: %v\n", j.Name, err)
+			return
+		}
+		if !acquired {
+			fmt.Printf("%s: skip (already running)\n", j.Name)
+			return
+		}
+		defer lock.Close()
+	}
+
+	js := readState(filepath.Join(stateDir, "state.json")).Jobs[j.Name]
+	last, err := state.ParseRun(js.LastRun)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: job %q state: %v\n", j.Name, err)
+	}
+	policy := retryPolicy(j, js)
+	runAt := tickStart
+	if j.Retries > 0 {
+		runAt = clock()
+	}
+	if due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, policy); !due {
+		fmt.Printf("%s: skip (%s)\n", j.Name, reason)
+		return
+	}
+	if dry {
+		fmt.Printf("%s: run\n", j.Name)
+		return
+	}
+	if !runner.Guard(j) {
+		fmt.Printf("%s: skip (guard)\n", j.Name)
+		saveJob(stateDir, j.Name, guardSkip(js, runAt))
+		return
+	}
+	if j.Retries > 0 {
+		runAt = clock()
+		if due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, policy); !due {
+			fmt.Printf("%s: skip (%s)\n", j.Name, reason)
+			return
+		}
+	}
+	fmt.Printf("%s: run\n", j.Name)
+	result, runErr := runner.Run(j, trigger, configDir, stateDir, runAt)
+	if runErr != nil {
+		fmt.Fprintf(os.Stderr, "job %q: %v\n", j.Name, runErr)
+	}
+	normalizeFailure(&result)
+	saveJob(stateDir, j.Name, recordRun(j, js, result, runAt, last))
 }
 
 func runOne(path, configDir string, args []string) int {
@@ -262,25 +272,20 @@ func runOne(path, configDir string, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	// Lock the entire state update across all manifests in this directory.
-	lock, acquired, err := state.TryLock(stateDir)
+	lock, acquired, err := state.TryJobLock(stateDir, name)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	if !acquired {
-		fmt.Fprintln(os.Stderr, "another dispatcher is running")
+		fmt.Fprintf(os.Stderr, "job %q is already running\n", name)
 		return 1
 	}
 	defer lock.Close()
-	statePath := filepath.Join(stateDir, "state.json")
+	js := readState(filepath.Join(stateDir, "state.json")).Jobs[name]
 	if !*force && !runner.Guard(j) {
 		fmt.Printf("%s: skip (guard)\n", name)
-		st := readState(statePath)
-		st.Jobs[name] = guardSkip(st.Jobs[name], time.Now())
-		if saveErr := state.Save(statePath, st); saveErr != nil {
-			fmt.Fprintf(os.Stderr, "state save: %v\n", saveErr)
-		}
+		saveJob(stateDir, name, guardSkip(js, time.Now()))
 		return 0
 	}
 	now := time.Now()
@@ -289,13 +294,8 @@ func runOne(path, configDir string, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 	}
 	normalizeFailure(&result)
-	st := readState(statePath)
-	js := st.Jobs[name]
 	last, _ := state.ParseRun(js.LastRun)
-	st.Jobs[name] = recordRun(j, js, result, now, last)
-	if saveErr := state.Save(statePath, st); saveErr != nil {
-		fmt.Fprintf(os.Stderr, "state save: %v\n", saveErr)
-	}
+	saveJob(stateDir, name, recordRun(j, js, result, now, last))
 	fmt.Printf("%s: %s (exit %d)\n", name, result.Status, result.ExitCode)
 	if result.Status == "ok" {
 		return 0
@@ -321,6 +321,22 @@ func readState(path string) state.State {
 		fmt.Fprintf(os.Stderr, "warning: state unreadable; treating as empty: %v\n", err)
 	}
 	return st
+}
+
+func saveJob(dir, name string, job state.JobState) {
+	lock, err := state.LockUpdate(dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "state lock: %v\n", err)
+		return
+	}
+	defer lock.Close()
+	path := filepath.Join(dir, "state.json")
+	// Reload under the write lock to preserve updates from other jobs.
+	st := readState(path)
+	st.Jobs[name] = job
+	if err := state.Save(path, st); err != nil {
+		fmt.Fprintf(os.Stderr, "state save: %v\n", err)
+	}
 }
 
 func retryPolicy(j manifest.Job, js state.JobState) schedule.Retry {

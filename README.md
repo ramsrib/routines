@@ -88,9 +88,9 @@ the tie.
 
 A manual run still bypasses the schedule and window. A failed
 manual run after a failure uses a retry slot if it belongs to the same period.
-Manual runs and ticks share one dispatcher lock per state directory, even
-when they use different manifests. A manual run exits with an error if
-another dispatcher holds that lock.
+Ticks run one at a time per state directory. Manual runs can run alongside
+a tick or invoke another job. Each job name can run only once at a time in
+a state directory, even across different manifests.
 
 ## The job contract
 

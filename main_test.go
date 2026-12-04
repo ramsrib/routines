@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -31,7 +32,7 @@ func TestTickRechecksAfterGuard(t *testing.T) {
 	}{
 		{"retry crosses regular boundary", "every:1h", "", 1, true},
 		{"window closes during retry guard", "every:1h", "10:00-11:00", 1, false},
-		{"window closes during regular guard", "every:30m", "10:00-11:00", 0, false},
+		{"window closes during zero-retry guard", "every:30m", "10:00-11:00", 0, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -77,6 +78,46 @@ window = %q
 	}
 }
 
+func TestTickJobCanRunAnotherJob(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "routines")
+	if output, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build routines: %v\n%s", err, output)
+	}
+	stateBase := filepath.Join(dir, "state")
+	t.Setenv("XDG_STATE_HOME", stateBase)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	t.Setenv("ROUTINES_TEST_BIN", bin)
+	path := filepath.Join(dir, "jobs.toml")
+	writeTestFile(t, path, `[jobs.a_parent]
+schedule = "daily"
+entrypoint = "parent"
+timeout = "5s"
+
+[jobs.child]
+schedule = "daily"
+entrypoint = "child"
+`)
+	writeTestFile(t, filepath.Join(dir, "parent"), "#!/bin/sh\nexec \"$ROUTINES_TEST_BIN\" --manifest jobs.toml run child\n")
+	writeTestFile(t, filepath.Join(dir, "child"), "#!/bin/sh\nprintf '%s\\n' \"$ROUTINE_TRIGGER\" >> child_runs\n")
+
+	output, err := exec.Command(bin, "--manifest", path, "tick", "--trigger", "launchd").CombinedOutput()
+	if err != nil {
+		t.Fatalf("tick: %v\n%s", err, output)
+	}
+	st, err := state.Load(filepath.Join(stateBase, "routines", "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Jobs["a_parent"].LastStatus != "ok" || st.Jobs["child"].LastStatus != "ok" {
+		t.Errorf("both parent and nested child should succeed, got %+v\n%s", st, output)
+	}
+	runs, err := os.ReadFile(filepath.Join(dir, "child_runs"))
+	if err != nil || string(runs) != "manual\n" {
+		t.Errorf("child should run once from its parent, got %q (%v)", runs, err)
+	}
+}
+
 func TestStateWritersAcrossManifests(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", dir)
@@ -93,6 +134,10 @@ retries = 1
 	writeTestFile(t, manualPath, `[jobs.manual]
 schedule = "daily"
 entrypoint = "ok"
+
+[jobs.retry]
+schedule = "daily"
+entrypoint = "ok"
 `)
 	now := time.Now()
 	initial := state.JobState{LastRun: now.Add(-2 * time.Hour).Format(time.RFC3339), LastStatus: "fail", LastExit: 1}
@@ -101,10 +146,12 @@ entrypoint = "ok"
 	}
 	tickReady, releaseTick := make(chan struct{}), make(chan struct{})
 	tickDone := make(chan int, 1)
+	clockCalls := 0
 	clock := func() time.Time {
-		select {
-		case <-tickReady:
-		default:
+		clockCalls++
+		if clockCalls == 2 {
+			// The tick has read the old state and holds the execution lock
+			// for retry, but has yet to start the job.
 			close(tickReady)
 			<-releaseTick
 		}
@@ -118,7 +165,13 @@ entrypoint = "ok"
 	case <-time.After(5 * time.Second):
 		t.Fatal("tick did not take the dispatcher lock")
 	}
-	busyCode := runOne(manualPath, dir, []string{"manual"})
+	anotherTickStarted := false
+	tick(retryPath, dir, nil, func() time.Time {
+		anotherTickStarted = true
+		return now
+	})
+	sameJobCode := runOne(manualPath, dir, []string{"retry"})
+	manualCode := runOne(manualPath, dir, []string{"manual"})
 	close(releaseTick)
 	if code := <-tickDone; code != 0 {
 		t.Fatalf("tick exited %d", code)
@@ -131,18 +184,13 @@ entrypoint = "ok"
 		}
 		return st
 	}
-	afterTick := read()
-	if busyCode != 1 {
-		t.Errorf("manual run under another manifest's lock exited %d, want 1; saved manual record: %+v", busyCode, afterTick.Jobs["manual"])
+	if anotherTickStarted {
+		t.Error("a second tick started before the first tick finished")
 	}
-	if got := afterTick.Jobs["retry"]; got.RetryCount != 1 {
-		t.Errorf("retry ran without consuming a slot: %+v", got)
+	if sameJobCode != 1 || manualCode != 0 {
+		t.Errorf("manual exit codes while ticking: same job=%d, different job=%d, want 1 and 0", sameJobCode, manualCode)
 	}
-	if code := runOne(manualPath, dir, []string{"manual"}); code != 0 {
-		t.Fatalf("manual run after lock release exited %d", code)
-	}
-	final := read()
-	if final.Jobs["manual"].LastStatus != "ok" || final.Jobs["retry"] != afterTick.Jobs["retry"] {
+	if final := read(); final.Jobs["manual"].LastStatus != "ok" || final.Jobs["retry"].RetryCount != 1 {
 		t.Errorf("wanted both manual and tick state, got %+v", final)
 	}
 }
@@ -250,15 +298,14 @@ retry_after = "1h"
 		t.Fatalf("failed manual run did not consume a retry slot: %+v", afterManual)
 	}
 
-	lock, acquired, err := state.TryLock(filepath.Dir(statePath))
+	pending = age(afterManual, 25*time.Hour)
+	lock, acquired, err := state.TryJobLock(filepath.Dir(statePath), "example")
 	if err != nil || !acquired {
-		t.Fatalf("could not take state lock: acquired=%v error=%v", acquired, err)
+		t.Fatalf("could not take job lock: acquired=%v error=%v", acquired, err)
 	}
+	defer lock.Close()
 	busyCode := runCLI(manual)
-	if err := lock.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if got := tickAndLoad(); busyCode != 1 || got != afterManual {
+	if got := tickAndLoad(); busyCode != 1 || got != pending {
 		t.Fatalf("manual run under lock exited %d with state %+v, want exit 1 and unchanged state", busyCode, got)
 	}
 }
