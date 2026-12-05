@@ -58,10 +58,39 @@ cwd = "~"                       # optional working dir (default: manifest dir)
 entrypoint = "jobs/refresh-auth"  # executable; relative to the manifest dir
 guard = ""                      # optional `sh -c` command; non-zero exit → skip, retry next tick
 timeout = "5m"                  # default 10m
+grace = "15s"                   # time to clean up after SIGTERM (default 10s)
+retries = 2                     # extra attempts per period after a failure (default 0)
+retry_after = "30m"             # minimum delay after a failed attempt (default 1h)
 isolation = "host"              # host | podman | remote:<alias> — hint for the job, scheduler ignores
 requires = []                   # documented needs, e.g. ["gui", "keychain"]; scheduler ignores
 enabled = true
 ```
+
+`grace` and `retry_after` accept positive Go durations. At timeout, the
+dispatcher sends SIGTERM to the job's process group and sends SIGKILL after
+`grace` if processes remain. The log records the signals sent, and the result
+is `timeout` with exit code 124 even if cleanup succeeds.
+
+With `retries` enabled, a failed or timed-out job can run again on the first
+tick at or after `retry_after` from completion, within its window and before
+the next period starts. A guard skip leaves the retry pending without using
+an attempt. `routines status` and `routines list` show when a pending retry
+can run. A success or a new period resets the retry budget. Daily and weekly
+attempts belong to the calendar period in which they complete.
+
+For `every:` schedules, both the regular interval and the retry delay start
+again at the latest attempt's completion. A retry can run if its delay and
+window allow it before the regular interval elapses. Once the interval
+elapses, the next permitted run starts a new period, including when the two
+times tie. For example, `every:1h` with `retries = 2` and the default
+`retry_after = "1h"` gets zero extra attempts because the regular run wins
+the tie.
+
+A manual run still bypasses the schedule and window. A failed
+manual run after a failure uses a retry slot if it belongs to the same period.
+Ticks run one at a time per state directory. Manual runs can run alongside
+a tick or invoke another job. Each job name can run only once at a time in
+a state directory, even across different manifests.
 
 ## The job contract
 
@@ -95,6 +124,6 @@ works well; launchd coalesces a catch-up run after wake):
 `OnUnitActiveSec=15min`, `Persistent=true`) invoking
 `routines tick --trigger systemd`.
 
-`tick` always exits 0 — a skipped or failed job is logged, never surfaced to
-launchd/systemd as a crash. State (last runs, lock) lives in
+`tick` logs skipped or failed jobs and exits 0. If a state update fails,
+`tick` reports the error and exits nonzero. State (last runs, lock) lives in
 `~/.local/state/routines/`.

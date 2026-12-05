@@ -25,6 +25,12 @@ type Window struct {
 	EndMinute   int
 }
 
+type Retry struct {
+	Limit, Count int
+	After        time.Duration
+	Failed       bool
+}
+
 func Parse(value string) (Schedule, error) {
 	if value == "daily" {
 		return Schedule{Kind: Daily}, nil
@@ -77,78 +83,108 @@ func clockMinute(value string) (int, error) {
 	return t.Hour()*60 + t.Minute(), nil
 }
 
-// NextDue returns the earliest instant at or after now when the job could
-// fire: the schedule's next period boundary after lastRun, clamped into the
-// window. Mirrors Due: NextDue(now) == now exactly when Due(now) is true.
-func NextDue(s Schedule, window *Window, now time.Time, lastRun *time.Time) time.Time {
-	candidate := now
-	if lastRun != nil {
-		switch s.Kind {
-		case Daily:
-			midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-			if !lastRun.Before(midnight) {
-				candidate = midnight.AddDate(0, 0, 1)
-			}
-		case Weekly:
-			daysBack := (int(now.Weekday()) - int(s.Weekday) + 7) % 7
-			occurrence := time.Date(now.Year(), now.Month(), now.Day()-daysBack, 0, 0, 0, 0, now.Location())
-			if !occurrence.After(*lastRun) {
-				occurrence = occurrence.AddDate(0, 0, 7)
-			}
-			if occurrence.After(now) {
-				candidate = occurrence
-			}
-		case Every:
-			if next := lastRun.Add(s.Interval); next.After(now) {
-				candidate = next
-			}
-		}
-	}
-	return clampToWindow(candidate, window)
-}
-
-// clampToWindow moves t forward to the nearest instant inside the window:
-// t itself when already inside, today's window start when before it, and
-// tomorrow's window start when past today's end.
-func clampToWindow(t time.Time, window *Window) time.Time {
-	if window == nil {
-		return t
-	}
-	minute := t.Hour()*60 + t.Minute()
-	day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
-	switch {
-	case minute < window.StartMinute:
-		return day.Add(time.Duration(window.StartMinute) * time.Minute)
-	case minute >= window.EndMinute:
-		return day.AddDate(0, 0, 1).Add(time.Duration(window.StartMinute) * time.Minute)
-	default:
-		return t
-	}
-}
-
-func Due(s Schedule, window *Window, now time.Time, lastRun *time.Time) (bool, string) {
-	if window != nil {
-		minute := now.Hour()*60 + now.Minute()
-		if minute < window.StartMinute || minute >= window.EndMinute {
-			return false, "outside window"
-		}
-	}
-	if lastRun == nil {
-		return true, "due"
-	}
-	var due bool
+// NextPeriod returns the regular period boundary following a run, before any
+// window restriction. Calendar schedules use the supplied time's location.
+func (s Schedule) NextPeriod(lastRun time.Time) time.Time {
 	switch s.Kind {
 	case Daily:
-		midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-		due = lastRun.Before(midnight)
+		return startOfLocalDate(lastRun, 1)
 	case Weekly:
-		daysBack := (int(now.Weekday()) - int(s.Weekday) + 7) % 7
-		occurrence := time.Date(now.Year(), now.Month(), now.Day()-daysBack, 0, 0, 0, 0, now.Location())
-		due = occurrence.After(*lastRun) && !occurrence.After(now)
-	case Every:
-		due = now.Sub(*lastRun) >= s.Interval
+		daysAhead := (int(s.Weekday) - int(lastRun.Weekday()) + 7) % 7
+		if daysAhead == 0 {
+			daysAhead = 7
+		}
+		return startOfLocalDate(lastRun, daysAhead)
+	default:
+		return lastRun.Add(s.Interval)
 	}
-	if !due {
+}
+
+// startOfLocalDate finds the first instant of the target date after lastRun.
+// A clock change can skip or repeat midnight, or skip the entire date.
+func startOfLocalDate(lastRun time.Time, daysAhead int) time.Time {
+	year, month, day := lastRun.Date()
+	wallMidnight := time.Date(year, month, day+daysAhead, 0, 0, 0, 0, time.UTC)
+	for t := lastRun; ; {
+		_, offset := t.Zone()
+		candidate := wallMidnight.Add(-time.Duration(offset) * time.Second).In(t.Location())
+		if !candidate.After(t) {
+			return t
+		}
+		_, zoneEnd := t.ZoneBounds()
+		if !zoneEnd.IsZero() && zoneEnd.After(t) && !zoneEnd.After(candidate) {
+			t = zoneEnd
+			continue
+		}
+		_, candidateOffset := candidate.Zone()
+		if candidateOffset == offset {
+			return candidate
+		}
+		// ZoneBounds can return stale extrapolated bounds near year end.
+		t = nextMinute(t)
+	}
+}
+
+// NextDue returns the earliest permitted time at or after now, and whether
+// it is a retry. A retry must fit before the next regular period begins.
+func NextDue(s Schedule, window *Window, now time.Time, lastRun *time.Time, retry Retry) (time.Time, bool) {
+	if lastRun == nil {
+		return clampToWindow(now, window), false
+	}
+	last := lastRun.In(now.Location())
+	regular := s.NextPeriod(last)
+	if retry.Failed && retry.Count < retry.Limit && now.Before(regular) {
+		candidate := clampToWindow(atOrAfter(last.Add(retry.After), now), window)
+		if candidate.Before(regular) {
+			return candidate, true
+		}
+	}
+	return clampToWindow(atOrAfter(regular, now), window), false
+}
+
+func atOrAfter(candidate, now time.Time) time.Time {
+	if candidate.Before(now) {
+		return now
+	}
+	return candidate
+}
+
+// clampToWindow moves t forward to the nearest instant inside the window.
+func clampToWindow(t time.Time, window *Window) time.Time {
+	for !window.contains(t) {
+		minute := t.Hour()*60 + t.Minute()
+		untilStart := (window.StartMinute - minute + 24*60) % (24 * 60)
+		step := nextMinute(t)
+		start := step.Add(time.Duration(untilStart-1) * time.Minute)
+		// Recalculate at a clock change so a skipped or repeated hour
+		// cannot move a retry outside its local-time window.
+		_, zoneEnd := t.ZoneBounds()
+		if !zoneEnd.IsZero() && zoneEnd.After(t) && !zoneEnd.After(start) {
+			t = zoneEnd
+		} else if window.contains(start) {
+			return start
+		} else {
+			t = step
+		}
+	}
+	return t
+}
+
+func nextMinute(t time.Time) time.Time {
+	return t.Add(time.Minute - time.Duration(t.Second())*time.Second - time.Duration(t.Nanosecond()))
+}
+
+func (w *Window) contains(t time.Time) bool {
+	minute := t.Hour()*60 + t.Minute()
+	return w == nil || (minute >= w.StartMinute && minute < w.EndMinute)
+}
+
+func Due(s Schedule, window *Window, now time.Time, lastRun *time.Time, retry Retry) (bool, string) {
+	if !window.contains(now) {
+		return false, "outside window"
+	}
+	next, _ := NextDue(s, window, now, lastRun, retry)
+	if next.After(now) {
 		return false, "not due"
 	}
 	return true, "due"

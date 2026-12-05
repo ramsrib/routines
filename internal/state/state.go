@@ -1,6 +1,7 @@
 package state
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +16,16 @@ type JobState struct {
 	LastStatus    string `json:"last_status,omitempty"`
 	LastExit      int    `json:"last_exit"`
 	LastGuardSkip string `json:"last_guard_skip,omitempty"`
+	RetryCount    int    `json:"retry_count,omitempty"`
 }
+
+func (s JobState) LastRunFailed() bool {
+	// A guard skip replaces the displayed status while preserving the last
+	// attempt's exit code. This also works for state written by older versions.
+	return s.LastStatus == "fail" || s.LastStatus == "timeout" ||
+		(s.LastStatus == "guard-skip" && s.LastExit != 0)
+}
+
 type State struct {
 	Jobs map[string]JobState `json:"jobs"`
 }
@@ -94,16 +104,36 @@ func Save(path string, s State) error {
 
 type Lock struct{ file *os.File }
 
-func TryLock(dir string) (*Lock, bool, error) {
-	if err := os.MkdirAll(dir, 0700); err != nil {
+func TryTickLock(dir string) (*Lock, bool, error) {
+	// Keep the existing lock path so ticks from older versions serialize too.
+	return lockFile(filepath.Join(dir, "state.lock"), syscall.LOCK_EX|syscall.LOCK_NB)
+}
+
+func TryJobLock(dir, name string) (*Lock, bool, error) {
+	key := fmt.Sprintf("%x.lock", sha256.Sum256([]byte(name)))
+	return lockFile(filepath.Join(dir, "job_locks", key), syscall.LOCK_EX|syscall.LOCK_NB)
+}
+
+func LockUpdate(dir string) (*Lock, error) {
+	lock, _, err := lockFile(filepath.Join(dir, "state_update.lock"), syscall.LOCK_EX)
+	return lock, err
+}
+
+func lockFile(path string, how int) (*Lock, bool, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, false, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "state.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, false, err
 	}
-	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	if errors.Is(err, syscall.EWOULDBLOCK) {
+	for {
+		err = syscall.Flock(int(f.Fd()), how)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if how&syscall.LOCK_NB != 0 && errors.Is(err, syscall.EWOULDBLOCK) {
 		f.Close()
 		return nil, false, nil
 	}

@@ -36,6 +36,53 @@ func TestLoadDefaults(t *testing.T) {
 	if !j.Enabled || j.Timeout != 10*time.Minute || j.Isolation != "host" || j.CWD != realDir || j.Entrypoint != filepath.Join(realDir, "job") {
 		t.Fatalf("unexpected defaults: %+v", j)
 	}
+	if j.Grace != 10*time.Second || j.Retries != 0 || j.RetryAfter != time.Hour {
+		t.Fatalf("unexpected grace or retry defaults: %+v", j)
+	}
+}
+
+func TestLoadGraceAndRetries(t *testing.T) {
+	tests := []struct {
+		name, fields string
+		grace        time.Duration
+		retries      int
+		after        time.Duration
+		wantError    string
+	}{
+		{"explicit", "grace='5s'\nretries=2\nretry_after='20m'", 5 * time.Second, 2, 20 * time.Minute, ""},
+		{"zero retries", "retries=0", 10 * time.Second, 0, time.Hour, ""},
+		{"bad grace", "grace='later'", 0, 0, 0, "grace"},
+		{"empty grace", "grace=''", 0, 0, 0, "grace"},
+		{"zero grace", "grace='0s'", 0, 0, 0, "grace"},
+		{"negative grace", "grace='-5s'", 0, 0, 0, "grace"},
+		{"numeric grace", "grace=5", 0, 0, 0, "grace"},
+		{"negative retries", "retries=-1", 0, 0, 0, "retries"},
+		{"fractional retries", "retries=1.5", 0, 0, 0, "retries"},
+		{"bad retry delay", "retry_after='later'", 0, 0, 0, "retry_after"},
+		{"empty retry delay", "retry_after=''", 0, 0, 0, "retry_after"},
+		{"zero retry delay", "retry_after='0s'", 0, 0, 0, "retry_after"},
+		{"negative retry delay", "retry_after='-5s'", 0, 0, 0, "retry_after"},
+		{"numeric retry delay", "retry_after=5", 0, 0, 0, "retry_after"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeFixture(t, t.TempDir(), "[jobs.example]\nschedule='daily'\nentrypoint='job'\n"+tt.fields+"\n")
+			m, err := Load(path)
+			if tt.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+					t.Fatalf("error=%v, want error about %s", err, tt.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			j := m.Jobs["example"]
+			if j.Grace != tt.grace || j.Retries != tt.retries || j.RetryAfter != tt.after {
+				t.Fatalf("unexpected grace or retry settings: %+v", j)
+			}
+		})
+	}
 }
 
 func TestOwnerPassthrough(t *testing.T) {
