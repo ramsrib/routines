@@ -484,6 +484,7 @@ func TestTickBlocksJobMissingFullDiskAccess(t *testing.T) {
 [jobs.example]
 schedule = "every:15m"
 entrypoint = "job"
+guard = "touch guard-ran"
 requires = ["keychain", "full_disk_access"]
 `)
 	writeTestFile(t, filepath.Join(dir, "job"), "#!/bin/sh\ntouch ran\n")
@@ -505,8 +506,10 @@ requires = ["keychain", "full_disk_access"]
 			t.Fatalf("tick exited %d", code)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(dir, "ran")); err == nil {
-		t.Fatal("blocked job ran")
+	for _, f := range []string{"ran", "guard-ran"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+			t.Fatalf("blocked job left %s: neither the guard nor the job may run", f)
+		}
 	}
 	notified, err := os.ReadFile(filepath.Join(dir, "notified"))
 	if err != nil {
@@ -539,5 +542,46 @@ requires = ["keychain", "full_disk_access"]
 	}
 	if got := st.Jobs["example"]; got.LastStatus != "ok" || got.LastBlocked != "" {
 		t.Fatalf("want ok with the block cleared, got %+v", got)
+	}
+}
+
+func TestTickRetriesFailedOnBlockedHook(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", dir)
+	path := filepath.Join(dir, "jobs.toml")
+	writeTestFile(t, path, `on_blocked = 'echo attempt >> notified; exit 1'
+[jobs.example]
+schedule = "every:15m"
+entrypoint = "job"
+requires = ["full_disk_access"]
+`)
+	writeTestFile(t, filepath.Join(dir, "job"), "#!/bin/sh\n")
+	refused := filepath.Join(dir, "refused")
+	if err := os.WriteFile(refused, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root opens mode-0 files")
+	}
+	orig := runner.FullDiskAccessProbe
+	t.Cleanup(func() { runner.FullDiskAccessProbe = orig })
+	runner.FullDiskAccessProbe = func() string { return refused }
+	now := time.Date(2026, time.December, 8, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 2; i++ {
+		at := now.Add(time.Duration(i) * 15 * time.Minute)
+		if code := tick(path, dir, nil, func() time.Time { return at }); code != 0 {
+			t.Fatalf("tick exited %d", code)
+		}
+	}
+	notified, _ := os.ReadFile(filepath.Join(dir, "notified"))
+	if n := strings.Count(string(notified), "attempt"); n != 2 {
+		t.Fatalf("a failed alert should be retried each tick, got %d attempts", n)
+	}
+	st, err := state.Load(filepath.Join(dir, "routines", "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Jobs["example"]; got.LastStatus != "blocked" || got.LastBlocked != "" {
+		t.Fatalf("want blocked and not yet announced, got %+v", got)
 	}
 }

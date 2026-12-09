@@ -25,19 +25,18 @@ var FullDiskAccessProbe = func() string {
 	return "/Library/Application Support/com.apple.TCC/TCC.db"
 }
 
-// Missing explains each enforced requirement of job that this process lacks.
-// macOS judges Full Disk Access for the dispatcher process, and every job it
-// starts inherits that verdict, so checking here predicts what the job sees.
-func Missing(job manifest.Job) []string {
-	var missing []string
+// Missing explains the enforced requirement of job that this process lacks,
+// or returns "". macOS judges Full Disk Access for the dispatcher process, and
+// every job it starts inherits that verdict, so checking here predicts what
+// the job sees.
+func Missing(job manifest.Job) string {
 	for _, req := range job.Requires {
 		if req == FullDiskAccess && !hasFullDiskAccess() {
-			missing = append(missing, fmt.Sprintf(
-				"needs %s: grant it to %s in System Settings > Privacy & Security > Full Disk Access",
-				FullDiskAccess, executable()))
+			return fmt.Sprintf("needs %s: grant it to %s in System Settings > Privacy & Security > Full Disk Access",
+				FullDiskAccess, executable())
 		}
 	}
-	return missing
+	return ""
 }
 
 func hasFullDiskAccess() bool {

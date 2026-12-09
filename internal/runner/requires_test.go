@@ -39,11 +39,11 @@ func TestMissingFullDiskAccess(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			FullDiskAccessProbe = func() string { return tt.probe }
 			got := Missing(tt.job)
-			if (len(got) > 0) != tt.wantMissing {
+			if (got != "") != tt.wantMissing {
 				t.Fatalf("Missing = %q, want missing=%t", got, tt.wantMissing)
 			}
-			if tt.wantMissing && !strings.Contains(got[0], "Full Disk Access") {
-				t.Errorf("message does not say what to grant: %q", got[0])
+			if tt.wantMissing && !strings.Contains(got, "Full Disk Access") {
+				t.Errorf("message does not say what to grant: %q", got)
 			}
 		})
 	}

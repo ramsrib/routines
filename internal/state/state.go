@@ -16,7 +16,7 @@ type JobState struct {
 	LastStatus    string `json:"last_status,omitempty"`
 	LastExit      int    `json:"last_exit"`
 	LastGuardSkip string `json:"last_guard_skip,omitempty"`
-	LastBlocked   string `json:"last_blocked,omitempty"` // set while a missing requirement keeps the job from running
+	LastBlocked   string `json:"last_blocked,omitempty"` // when on_blocked announced the current blocked episode; a run clears it
 	RetryCount    int    `json:"retry_count,omitempty"`
 }
 

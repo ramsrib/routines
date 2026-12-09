@@ -32,10 +32,11 @@ func Guard(job manifest.Job) bool {
 }
 
 // OnBlocked runs the manifest's on_blocked hook, if any, for a job that could
-// not run because of message. The hook's output goes to stderr.
-func OnBlocked(job manifest.Job, message string) {
+// not run because of message. The hook's output goes to stderr. An error means
+// the alert did not go out, so the caller tries again on the next tick.
+func OnBlocked(job manifest.Job, message string) error {
 	if job.OnBlocked == "" {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -46,7 +47,9 @@ func OnBlocked(job manifest.Job, message string) {
 	cmd.Env = append(os.Environ(), "ROUTINE_NAME="+job.Name, "ROUTINE_MESSAGE="+message)
 	if err := cmd.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "job %q: on_blocked: %v\n", job.Name, err)
+		return err
 	}
+	return nil
 }
 
 func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (Result, error) {

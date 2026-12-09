@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
-	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -233,6 +232,13 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 		fmt.Printf("%s: run\n", j.Name)
 		return nil
 	}
+	// Before the guard: a guard that reads protected data would otherwise
+	// fail on the missing grant and look like an ordinary skip.
+	if message := runner.Missing(j); message != "" {
+		fmt.Printf("%s: blocked (%s)\n", j.Name, message)
+		announced := js.LastBlocked != "" || runner.OnBlocked(j, message) == nil
+		return saveJob(stateDir, j.Name, blocked(js, runAt, announced))
+	}
 	if !runner.Guard(j) {
 		fmt.Printf("%s: skip (guard)\n", j.Name)
 		return saveJob(stateDir, j.Name, guardSkip(js, runAt))
@@ -243,14 +249,6 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 			fmt.Printf("%s: skip (%s)\n", j.Name, reason)
 			return nil
 		}
-	}
-	if missing := runner.Missing(j); len(missing) > 0 {
-		message := strings.Join(missing, "; ")
-		fmt.Printf("%s: blocked (%s)\n", j.Name, message)
-		if js.LastBlocked == "" {
-			runner.OnBlocked(j, message) // once per episode; a run clears it
-		}
-		return saveJob(stateDir, j.Name, blocked(js, runAt))
 	}
 	fmt.Printf("%s: run\n", j.Name)
 	result, runErr := runner.Run(j, trigger, configDir, stateDir, runAt)
@@ -303,6 +301,12 @@ func runOne(path, configDir string, args []string) int {
 		return 1
 	}
 	js := st.Jobs[name]
+	// A manual run is judged on the terminal's grant, so it reports and
+	// leaves the scheduled job's state to tick.
+	if message := runner.Missing(j); message != "" {
+		fmt.Fprintf(os.Stderr, "%s: blocked (%s)\n", name, message)
+		return 1
+	}
 	if !*force && !runner.Guard(j) {
 		fmt.Printf("%s: skip (guard)\n", name)
 		if err := saveJob(stateDir, name, guardSkip(js, time.Now())); err != nil {
@@ -310,13 +314,6 @@ func runOne(path, configDir string, args []string) int {
 			return 1
 		}
 		return 0
-	}
-	if missing := runner.Missing(j); len(missing) > 0 {
-		fmt.Fprintf(os.Stderr, "%s: blocked (%s)\n", name, strings.Join(missing, "; "))
-		if err := saveJob(stateDir, name, blocked(js, time.Now())); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-		}
-		return 1
 	}
 	now := time.Now()
 	result, err := runner.Run(j, "manual", configDir, stateDir, now)
@@ -385,9 +382,11 @@ func guardSkip(js state.JobState, now time.Time) state.JobState {
 	return js
 }
 
-func blocked(js state.JobState, now time.Time) state.JobState {
+// blocked records a job kept from running by a missing requirement.
+// LastBlocked marks the episode as announced; the next real run clears it.
+func blocked(js state.JobState, now time.Time, announced bool) state.JobState {
 	js.LastStatus = "blocked"
-	if js.LastBlocked == "" {
+	if announced && js.LastBlocked == "" {
 		js.LastBlocked = now.Format(time.RFC3339)
 	}
 	return js

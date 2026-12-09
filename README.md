@@ -106,11 +106,14 @@ System Settings > Privacy & Security > Full Disk Access. A blocked job stays
 due and runs on the first tick after the grant. Other `requires` values are
 documentation.
 
-The manifest's top-level `on_blocked` is a `sh -c` command run once when a job
-becomes blocked (again only after it has run since), with `ROUTINE_NAME` and
-`ROUTINE_MESSAGE` in its environment. Point it at whatever reaches you: a
-push, a mail, a `terminal-notifier` call. Manual `routines run` prints the
-reason instead.
+The manifest's top-level `on_blocked` is a `sh -c` command run once per
+blocked episode, with `ROUTINE_NAME` and `ROUTINE_MESSAGE` in its environment;
+a non-zero exit means the alert didn't go out, so the next tick tries again,
+and the job's next real run ends the episode. Point it at whatever reaches
+you: a push, a mail, a `terminal-notifier` call. The check runs before the
+guard, so a guard that reads protected data can't hide a missing grant. A
+manual `routines run` is judged on the terminal's own grant; it prints the
+reason and leaves the job's state alone.
 
 ## The job contract
 
