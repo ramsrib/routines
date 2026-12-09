@@ -50,6 +50,8 @@ setup; relative `entrypoint` paths resolve against the symlink-resolved
 manifest's directory, so job scripts can live next to it in the repo.
 
 ```toml
+on_blocked = 'notify-me "$ROUTINE_MESSAGE"'  # optional `sh -c` hook when a job is blocked (see below)
+
 [jobs.refresh-auth]
 owner = "infra"                 # optional: project the job belongs to; shown in list/status, scheduler ignores
 schedule = "daily"              # daily | every:<Go duration> | weekly:<weekday>
@@ -62,7 +64,7 @@ grace = "15s"                   # time to clean up after SIGTERM (default 10s)
 retries = 2                     # extra attempts per period after a failure (default 0)
 retry_after = "30m"             # minimum delay after a failed attempt (default 1h)
 isolation = "host"              # host | podman | remote:<alias> — hint for the job, scheduler ignores
-requires = []                   # documented needs, e.g. ["gui", "keychain"]; scheduler ignores
+requires = []                   # needs, e.g. ["gui", "keychain"]; only "full_disk_access" is checked (see below)
 enabled = true
 ```
 
@@ -91,6 +93,24 @@ manual run after a failure uses a retry slot if it belongs to the same period.
 Ticks run one at a time per state directory. Manual runs can run alongside
 a tick or invoke another job. Each job name can run only once at a time in
 a state directory, even across different manifests.
+
+### Requirements and `on_blocked`
+
+`requires = ["full_disk_access"]` is checked on macOS before the job runs.
+macOS decides Full Disk Access for the dispatcher process, and every job it
+starts inherits that, so a job that reads Mail, Messages, Safari or other
+protected data fails with "Operation not permitted" unless `routines` itself
+holds the grant. When it doesn't, the job does not run: it is `blocked`,
+`routines status` shows that, and the tick prints the binary to add under
+System Settings > Privacy & Security > Full Disk Access. A blocked job stays
+due and runs on the first tick after the grant. Other `requires` values are
+documentation.
+
+The manifest's top-level `on_blocked` is a `sh -c` command run once when a job
+becomes blocked (again only after it has run since), with `ROUTINE_NAME` and
+`ROUTINE_MESSAGE` in its environment. Point it at whatever reaches you: a
+push, a mail, a `terminal-notifier` call. Manual `routines run` prints the
+reason instead.
 
 ## The job contract
 

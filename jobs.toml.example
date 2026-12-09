@@ -1,5 +1,8 @@
 # Copy this file to ~/.config/routines/jobs.toml and uncomment jobs to use them.
 
+# Tells you when a job can't run because a requirement is missing.
+#on_blocked = 'osascript -e "display notification \"$ROUTINE_MESSAGE\" with title \"routines: $ROUTINE_NAME\""'
+
 #[jobs.refresh-auth]
 #owner = "infra"
 #schedule = "daily"

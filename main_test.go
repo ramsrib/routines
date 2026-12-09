@@ -474,3 +474,70 @@ func TestRecordRunPeriodBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestTickBlocksJobMissingFullDiskAccess(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", dir)
+	statePath := filepath.Join(dir, "routines", "state.json")
+	path := filepath.Join(dir, "jobs.toml")
+	writeTestFile(t, path, `on_blocked = 'printf "%s|%s\n" "$ROUTINE_NAME" "$ROUTINE_MESSAGE" >> notified'
+[jobs.example]
+schedule = "every:15m"
+entrypoint = "job"
+requires = ["keychain", "full_disk_access"]
+`)
+	writeTestFile(t, filepath.Join(dir, "job"), "#!/bin/sh\ntouch ran\n")
+	refused := filepath.Join(dir, "refused")
+	if err := os.WriteFile(refused, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root opens mode-0 files")
+	}
+	orig := runner.FullDiskAccessProbe
+	t.Cleanup(func() { runner.FullDiskAccessProbe = orig })
+	runner.FullDiskAccessProbe = func() string { return refused }
+
+	now := time.Date(2026, time.December, 8, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 2; i++ {
+		at := now.Add(time.Duration(i) * 15 * time.Minute)
+		if code := tick(path, dir, nil, func() time.Time { return at }); code != 0 {
+			t.Fatalf("tick exited %d", code)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ran")); err == nil {
+		t.Fatal("blocked job ran")
+	}
+	notified, err := os.ReadFile(filepath.Join(dir, "notified"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Split(strings.TrimSpace(string(notified)), "\n"); len(lines) != 1 ||
+		!strings.HasPrefix(lines[0], "example|needs full_disk_access") {
+		t.Fatalf("on_blocked should fire once per episode with the reason, got %q", notified)
+	}
+	st, err := state.Load(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Jobs["example"]; got.LastStatus != "blocked" || got.LastRun != "" || got.LastBlocked != now.Format(time.RFC3339) {
+		t.Fatalf("want blocked since the first tick and never run, got %+v", got)
+	}
+
+	// Once granted, the next tick runs the job and ends the episode.
+	runner.FullDiskAccessProbe = func() string { return "" }
+	at := now.Add(30 * time.Minute)
+	if code := tick(path, dir, nil, func() time.Time { return at }); code != 0 {
+		t.Fatalf("tick exited %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ran")); err != nil {
+		t.Fatal("job did not run after the grant")
+	}
+	st, err = state.Load(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Jobs["example"]; got.LastStatus != "ok" || got.LastBlocked != "" {
+		t.Fatalf("want ok with the block cleared, got %+v", got)
+	}
+}

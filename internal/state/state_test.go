@@ -21,6 +21,9 @@ func TestRoundTrip(t *testing.T) {
 				LastRun: "2026-07-22T10:00:00.123-07:00", LastStatus: "fail", LastExit: 1,
 				LastGuardSkip: "2026-07-21T10:00:00-07:00", RetryCount: tt.count,
 			}
+			if tt.count > 0 {
+				want.LastBlocked = "2026-07-22T11:00:00-07:00"
+			}
 			if err := Save(path, State{Jobs: map[string]JobState{"job": want}}); err != nil {
 				t.Fatal(err)
 			}
@@ -42,7 +45,7 @@ func TestRoundTrip(t *testing.T) {
 			job := raw["jobs"]["job"]
 			keys := []string{"last_run", "last_status", "last_exit", "last_guard_skip"}
 			if tt.count > 0 {
-				keys = append(keys, "retry_count")
+				keys = append(keys, "retry_count", "last_blocked")
 			}
 			if len(raw) != 1 || len(raw["jobs"]) != 1 || len(job) != len(keys) {
 				t.Fatalf("unexpected state fields: %s", b)

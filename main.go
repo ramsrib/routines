@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -243,6 +244,14 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 			return nil
 		}
 	}
+	if missing := runner.Missing(j); len(missing) > 0 {
+		message := strings.Join(missing, "; ")
+		fmt.Printf("%s: blocked (%s)\n", j.Name, message)
+		if js.LastBlocked == "" {
+			runner.OnBlocked(j, message) // once per episode; a run clears it
+		}
+		return saveJob(stateDir, j.Name, blocked(js, runAt))
+	}
 	fmt.Printf("%s: run\n", j.Name)
 	result, runErr := runner.Run(j, trigger, configDir, stateDir, runAt)
 	if runErr != nil {
@@ -301,6 +310,13 @@ func runOne(path, configDir string, args []string) int {
 			return 1
 		}
 		return 0
+	}
+	if missing := runner.Missing(j); len(missing) > 0 {
+		fmt.Fprintf(os.Stderr, "%s: blocked (%s)\n", name, strings.Join(missing, "; "))
+		if err := saveJob(stateDir, name, blocked(js, time.Now())); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		return 1
 	}
 	now := time.Now()
 	result, err := runner.Run(j, "manual", configDir, stateDir, now)
@@ -369,6 +385,14 @@ func guardSkip(js state.JobState, now time.Time) state.JobState {
 	return js
 }
 
+func blocked(js state.JobState, now time.Time) state.JobState {
+	js.LastStatus = "blocked"
+	if js.LastBlocked == "" {
+		js.LastBlocked = now.Format(time.RFC3339)
+	}
+	return js
+}
+
 func recordRun(j manifest.Job, js state.JobState, result runner.Result, started time.Time, last *time.Time) state.JobState {
 	count := 0
 	if j.Retries > 0 && result.Status != "ok" && last != nil && js.LastRunFailed() {
@@ -388,6 +412,7 @@ func recordRun(j manifest.Job, js state.JobState, result runner.Result, started 
 	}
 	js.LastRun, js.LastStatus, js.LastExit = result.Completed.Format(format), result.Status, result.ExitCode
 	js.RetryCount = count
+	js.LastBlocked = ""
 	return js
 }
 
@@ -418,6 +443,9 @@ func status(path string, out io.Writer) int {
 		js, ok := st.Jobs[name]
 		var last *time.Time
 		shown, statusText, exitText := "never", "-", "-"
+		if ok && js.LastStatus == "blocked" {
+			statusText = "blocked" // even before a first run
+		}
 		if ok && js.LastRun != "" {
 			shown, statusText, exitText = js.LastRun, js.LastStatus, strconv.Itoa(js.LastExit)
 			if t, err := time.Parse(time.RFC3339, js.LastRun); err == nil {

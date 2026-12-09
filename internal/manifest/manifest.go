@@ -28,11 +28,13 @@ type rawJob struct {
 }
 
 type rawManifest struct {
-	Jobs map[string]rawJob `toml:"jobs"`
+	OnBlocked string            `toml:"on_blocked"`
+	Jobs      map[string]rawJob `toml:"jobs"`
 }
 
 type Job struct {
 	Name, Owner, ScheduleText, WindowText, CWD, Entrypoint, Guard, Isolation string
+	OnBlocked                                                                string // manifest-level hook, copied to each job
 	Schedule                                                                 schedule.Schedule
 	Window                                                                   *schedule.Window
 	Timeout                                                                  time.Duration
@@ -66,6 +68,7 @@ func Load(path string) (*Manifest, error) {
 		if err != nil {
 			return nil, fmt.Errorf("job %q: %w", name, err)
 		}
+		job.OnBlocked = raw.OnBlocked
 		m.Jobs[name] = job
 	}
 	return m, nil
