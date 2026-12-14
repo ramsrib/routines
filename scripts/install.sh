@@ -13,7 +13,7 @@
 #     ROUTINES_CODESIGN_ID (default com.ramsrib.routines); the designated
 #     requirement names that identifier and the certificate's team, so any later
 #     build signed by the same team keeps the grant.
-#   - refuses to replace a DEST signed by a team with an unsigned (ad-hoc) build,
+#   - refuses to replace a certificate-signed DEST with an unsigned (ad-hoc) build,
 #     unless FORCE=1.
 #   - installs by rename, so a running copy keeps its file (overwriting the pages
 #     of a running signed binary gets it killed).
@@ -31,7 +31,9 @@ cp "$src" "$tmp"
 chmod 0755 "$tmp"
 
 team_of() {  # the team that signed $1, empty for ad-hoc or unsigned
-  codesign -d --verbose=2 "$1" 2>&1 | sed -nE 's/^TeamIdentifier=([A-Z0-9]{10})$/\1/p'
+  local signature
+  signature=$(codesign -d --verbose=2 "$1" 2>&1) || return 0
+  printf '%s\n' "$signature" | sed -nE 's/^TeamIdentifier=([A-Z0-9]{10})$/\1/p'
 }
 
 if [ "$(uname -s)" = Darwin ]; then
@@ -63,13 +65,12 @@ if [ "$(uname -s)" = Darwin ]; then
     fi
   fi
 
-  dest_team=""
-  [ -e "$dest" ] && dest_team=$(team_of "$dest")
-  if [ -n "$dest_team" ] && [ -z "$signed_team" ] && [ "${FORCE:-}" != 1 ]; then
-    echo "install.sh: refusing to replace $dest: it is signed by team $dest_team, and this build is" >&2
-    echo "  unsigned (ad-hoc). Installing it would drop its Full Disk Access grant." >&2
+  if [ -z "$signed_team" ] && [ "${FORCE:-}" != 1 ] && [ -e "$dest" ] &&
+       dest_signature=$(codesign -d --verbose=4 "$dest" 2>&1) && grep -q '^Authority=' <<<"$dest_signature"; then
+    echo "install.sh: refusing to replace certificate-signed $dest with an unsigned (ad-hoc) build." >&2
+    echo "  Installing it would drop its Full Disk Access grant." >&2
     echo "  Sign it: set ROUTINES_CODESIGN_IDENTITY, or ROUTINES_CODESIGN_KEYCHAIN to an unlocked" >&2
-    echo "  keychain with a Developer ID / Apple Development identity of team $dest_team." >&2
+    echo "  keychain with a Developer ID / Apple Development identity." >&2
     echo "  Or FORCE=1 to install unsigned anyway." >&2
     exit 1
   fi

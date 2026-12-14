@@ -31,7 +31,7 @@ On macOS, a job that needs Full Disk Access gets it through the `routines` binar
 ties that grant to the binary's code signature. A plain Go build is ad-hoc signed and changes
 signature every build, so `make install` signs it when you give it an identity
 (`ROUTINES_CODESIGN_IDENTITY`, or `ROUTINES_CODESIGN_KEYCHAIN` holding a Developer ID or Apple
-Development certificate) and refuses to replace a team-signed binary with an unsigned build
+Development certificate) and refuses to replace a certificate-signed binary with an unsigned build
 (`FORCE=1` overrides). Details: `scripts/install.sh`.
 
 Then point a trigger at it (see [Trigger setup](#trigger-setup)).

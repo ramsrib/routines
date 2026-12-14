@@ -14,7 +14,7 @@ build:
 	go build -trimpath -ldflags '$(LDFLAGS)' -o $(BIN) .
 
 # On macOS this signs the binary when an identity is available and refuses to
-# replace a team-signed binary with an unsigned one: that would drop its Full
+# replace a certificate-signed binary with an unsigned one: that would drop its Full
 # Disk Access grant (scripts/install.sh).
 install: build
 	@./scripts/install.sh $(BIN) $(BINDIR)/$(BIN)
