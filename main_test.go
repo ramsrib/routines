@@ -716,3 +716,41 @@ func TestFailedAlertIsRetriedNextTickEvenWhenNotDue(t *testing.T) {
 		t.Fatalf("retrying the alert must not rerun the job, runs=%q", b)
 	}
 }
+
+func TestPendingAlertIsDroppedWhenTheJobRecovers(t *testing.T) {
+	dir, run := failureFixture(t, "")
+	writeTestFile(t, filepath.Join(dir, "hook-down"), "")
+	run(0, "1")
+	run(15, "1")
+	if got := hookLines(t, dir); len(got) != 2 {
+		t.Fatalf("a due tick should try the alert once, got %q", got)
+	}
+	if err := os.Remove(filepath.Join(dir, "hook-down")); err != nil {
+		t.Fatal(err)
+	}
+	js := run(30, "0")
+	if got := hookLines(t, dir); js.FailureAlert != "" || js.LastFailed != "" || len(got) != 2 {
+		t.Fatalf("a recovered job needs no late alert, got %+v %q", js, got)
+	}
+}
+
+func TestPendingTimeoutAlertKeepsItsStatus(t *testing.T) {
+	dir, run := failureFixture(t, "timeout = \"200ms\"\ngrace = \"200ms\"\n")
+	writeTestFile(t, filepath.Join(dir, "hook-down"), "")
+	run(0, "hang")
+	run(5, "not-due")
+	if got := hookLines(t, dir); len(got) != 2 || !strings.HasPrefix(got[1], "failure|example|timeout|was stopped") {
+		t.Fatalf("want the retried alert to say timeout, got %q", got)
+	}
+}
+
+func TestShortDuration(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		30 * time.Second: "30s", 10 * time.Minute: "10m", 90 * time.Second: "1m30s",
+		time.Hour: "1h", 90 * time.Minute: "1h30m", 20 * time.Hour: "20h",
+	} {
+		if got := shortDuration(d); got != want {
+			t.Errorf("shortDuration(%v) = %q, want %q", d, got, want)
+		}
+	}
+}

@@ -220,12 +220,6 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: job %q state: %v\n", j.Name, err)
 	}
-	if !dry && js.FailureAlert != "" {
-		js = announceFailure(j, js, "fail", js.FailureAlert, clock())
-		if err := saveJob(stateDir, j.Name, js); err != nil {
-			return err
-		}
-	}
 	policy := retryPolicy(j, js)
 	runAt := tickStart
 	if j.Retries > 0 {
@@ -233,7 +227,10 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 	}
 	if due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, policy); !due {
 		fmt.Printf("%s: skip (%s)\n", j.Name, reason)
-		return nil
+		if dry || js.FailureAlert == "" {
+			return nil
+		}
+		return saveJob(stateDir, j.Name, retryAlert(j, js, runAt))
 	}
 	if dry {
 		fmt.Printf("%s: run\n", j.Name)
@@ -248,7 +245,7 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 	}
 	if !runner.Guard(j) {
 		fmt.Printf("%s: skip (guard)\n", j.Name)
-		return saveJob(stateDir, j.Name, guardSkip(js, runAt))
+		return saveJob(stateDir, j.Name, guardSkip(retryAlert(j, js, runAt), runAt))
 	}
 	if j.Retries > 0 {
 		runAt = clock()
@@ -286,12 +283,38 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 func failureMessage(j manifest.Job, result runner.Result) string {
 	what := fmt.Sprintf("failed with exit %d", result.ExitCode)
 	if result.Status == "timeout" {
-		what = fmt.Sprintf("was stopped at its %s timeout", strings.TrimSuffix(strings.TrimSuffix(j.Timeout.String(), "0s"), "0m"))
+		what = fmt.Sprintf("was stopped at its %s timeout", shortDuration(j.Timeout))
 	}
 	if result.Log == "" {
 		return what
 	}
 	return what + "; log: " + result.Log
+}
+
+// shortDuration prints 10m0s as 10m and 1h0m0s as 1h.
+func shortDuration(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
+}
+
+// retryAlert sends an alert whose hook failed earlier, on a tick where the job
+// itself does not run. When it does run, that run decides: a failure alerts
+// afresh and a success needs no alert.
+func retryAlert(j manifest.Job, js state.JobState, now time.Time) state.JobState {
+	if js.FailureAlert == "" {
+		return js
+	}
+	status := "fail"
+	if js.LastExit == 124 {
+		status = "timeout"
+	}
+	return announceFailure(j, js, status, js.FailureAlert, now)
 }
 
 // announceFailure runs on_failure once per broken episode. An alert that

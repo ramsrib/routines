@@ -131,7 +131,8 @@ A job that is killed at its timeout can't report it, so the manifest can. When
 a job exits non-zero or times out, the top-level `on_failure` command runs once,
 with `ROUTINE_NAME`, `ROUTINE_STATUS` (`fail` or `timeout`) and
 `ROUTINE_MESSAGE` (the reason and the log path). Later failures stay quiet until
-a good run, which runs `on_recovery` once and ends the episode. An `on_failure`
+a good run, which runs `on_recovery` once and ends the episode (if that command
+fails, the next good run tries it again, and new failures stay quiet until then). An `on_failure`
 that exits non-zero is tried again on the next tick. Failures of a manual
 `routines run` don't alert: you are looking at them.
 
