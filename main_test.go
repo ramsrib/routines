@@ -585,3 +585,134 @@ requires = ["full_disk_access"]
 		t.Fatalf("want blocked and not yet announced, got %+v", got)
 	}
 }
+
+// failureFixture is a job whose exit code comes from the file "code", with
+// hooks that log to "hooks" and fail while "hook-down" exists.
+func failureFixture(t *testing.T, extra string) (dir string, run func(minutes int, code string) state.JobState) {
+	t.Helper()
+	dir = t.TempDir()
+	t.Setenv("XDG_STATE_HOME", dir)
+	path := filepath.Join(dir, "jobs.toml")
+	writeTestFile(t, path, `on_failure = 'echo "failure|$ROUTINE_NAME|$ROUTINE_STATUS|$ROUTINE_MESSAGE" >> hooks; test ! -e hook-down'
+on_recovery = 'echo "recovery|$ROUTINE_NAME|$ROUTINE_STATUS" >> hooks; test ! -e hook-down'
+[jobs.example]
+schedule = "every:15m"
+entrypoint = "job"
+`+extra)
+	writeTestFile(t, filepath.Join(dir, "job"), "#!/bin/sh\necho ran >> runs\nc=$(cat code)\n[ \"$c\" = hang ] && exec sleep 30\nexit $c\n")
+	start := time.Now().Add(-24 * time.Hour)
+	return dir, func(minutes int, code string) state.JobState {
+		t.Helper()
+		writeTestFile(t, filepath.Join(dir, "code"), code)
+		// Runs record their real completion time, so age the last one to
+		// make the job due (or not) as the test asks.
+		sp := filepath.Join(dir, "routines", "state.json")
+		st, err := state.Load(sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := start.Add(time.Duration(minutes) * time.Minute)
+		if js, ok := st.Jobs["example"]; ok {
+			js.LastRun = at.Add(-15 * time.Minute).Format(time.RFC3339)
+			if code == "not-due" {
+				js.LastRun = at.Format(time.RFC3339)
+			}
+			st.Jobs["example"] = js
+			if err := state.Save(sp, st); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if rc := tick(path, dir, nil, func() time.Time { return at }); rc != 0 {
+			t.Fatalf("tick exited %d", rc)
+		}
+		if st, err = state.Load(sp); err != nil {
+			t.Fatal(err)
+		}
+		return st.Jobs["example"]
+	}
+}
+
+func hookLines(t *testing.T, dir string) []string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "hooks"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+func TestFailureHookFiresOncePerEpisodeAndRecovers(t *testing.T) {
+	dir, run := failureFixture(t, "")
+	if js := run(0, "0"); js.LastStatus != "ok" || hookLines(t, dir) != nil {
+		t.Fatalf("a good run must not alert: %+v %q", js, hookLines(t, dir))
+	}
+	run(15, "127")
+	js := run(30, "1")
+	if js.LastStatus != "fail" || js.LastFailed == "" || js.FailureAlert != "" {
+		t.Fatalf("want an announced failure, got %+v", js)
+	}
+	got := hookLines(t, dir)
+	if len(got) != 1 || !strings.HasPrefix(got[0], "failure|example|fail|failed with exit 127; log: "+dir) {
+		t.Fatalf("on_failure should fire once with the reason and log, got %q", got)
+	}
+	js = run(45, "0")
+	if js.LastFailed != "" {
+		t.Fatalf("recovery should clear the episode, got %+v", js)
+	}
+	run(60, "0")
+	if got = hookLines(t, dir); len(got) != 2 || got[1] != "recovery|example|ok" {
+		t.Fatalf("on_recovery should fire once, got %q", got)
+	}
+	run(75, "1")
+	if got = hookLines(t, dir); len(got) != 3 {
+		t.Fatalf("a new episode should alert again, got %q", got)
+	}
+}
+
+func TestTimeoutRunsFailureHook(t *testing.T) {
+	dir, run := failureFixture(t, "timeout = \"200ms\"\ngrace = \"200ms\"\n")
+	js := run(0, "hang")
+	got := hookLines(t, dir)
+	if js.LastStatus != "timeout" || len(got) != 1 || !strings.HasPrefix(got[0], "failure|example|timeout|was stopped at its 200ms timeout; log: ") {
+		t.Fatalf("a timeout must alert, got %+v %q", js, got)
+	}
+}
+
+func TestReportedExitIsNotAFailure(t *testing.T) {
+	dir, run := failureFixture(t, "retries = 2\nretry_after = \"1m\"\n")
+	js := run(0, "10")
+	if js.LastStatus != "reported" || js.LastExit != 10 || js.LastRunFailed() || hookLines(t, dir) != nil {
+		t.Fatalf("exit 10 is a finding: no alert, no retry; got %+v %q", js, hookLines(t, dir))
+	}
+	js.LastStatus = "guard-skip"
+	if js.LastRunFailed() {
+		t.Fatal("a guard skip after a reported run must not look failed")
+	}
+	run(15, "1")
+	js = run(30, "10")
+	if got := hookLines(t, dir); js.LastFailed != "" || len(got) != 2 || got[1] != "recovery|example|reported" {
+		t.Fatalf("a job that can report again has recovered, got %+v %q", js, got)
+	}
+}
+
+func TestFailedAlertIsRetriedNextTickEvenWhenNotDue(t *testing.T) {
+	dir, run := failureFixture(t, "")
+	writeTestFile(t, filepath.Join(dir, "hook-down"), "")
+	if js := run(0, "3"); js.FailureAlert == "" || js.LastFailed != "" {
+		t.Fatalf("want a pending alert, got %+v", js)
+	}
+	if err := os.Remove(filepath.Join(dir, "hook-down")); err != nil {
+		t.Fatal(err)
+	}
+	js := run(5, "not-due")
+	got := hookLines(t, dir)
+	if js.FailureAlert != "" || js.LastFailed == "" || len(got) != 2 || !strings.Contains(got[1], "failed with exit 3") {
+		t.Fatalf("the pending alert should go out on the next tick, got %+v %q", js, got)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "runs")); strings.Count(string(b), "ran") != 1 {
+		t.Fatalf("retrying the alert must not rerun the job, runs=%q", b)
+	}
+}

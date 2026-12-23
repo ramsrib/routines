@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -219,6 +220,12 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: job %q state: %v\n", j.Name, err)
 	}
+	if !dry && js.FailureAlert != "" {
+		js = announceFailure(j, js, "fail", js.FailureAlert, clock())
+		if err := saveJob(stateDir, j.Name, js); err != nil {
+			return err
+		}
+	}
 	policy := retryPolicy(j, js)
 	runAt := tickStart
 	if j.Retries > 0 {
@@ -256,7 +263,56 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 		fmt.Fprintf(os.Stderr, "job %q: %v\n", j.Name, runErr)
 	}
 	normalizeFailure(&result)
-	return saveJob(stateDir, j.Name, recordRun(j, js, result, runAt, last))
+	js = recordRun(j, js, result, runAt, last)
+	// Record the run before the hook: a hook that hangs or a tick killed
+	// meanwhile must not make the job run again.
+	if result.Broken() && js.LastFailed == "" && j.OnFailure != "" {
+		js.FailureAlert = failureMessage(j, result)
+	}
+	if err := saveJob(stateDir, j.Name, js); err != nil {
+		return err
+	}
+	if result.Broken() {
+		if js.FailureAlert == "" {
+			return nil
+		}
+		js = announceFailure(j, js, result.Status, js.FailureAlert, result.Completed)
+	} else {
+		js = announceRecovery(j, js, result.Status)
+	}
+	return saveJob(stateDir, j.Name, js)
+}
+
+func failureMessage(j manifest.Job, result runner.Result) string {
+	what := fmt.Sprintf("failed with exit %d", result.ExitCode)
+	if result.Status == "timeout" {
+		what = fmt.Sprintf("was stopped at its %s timeout", strings.TrimSuffix(strings.TrimSuffix(j.Timeout.String(), "0s"), "0m"))
+	}
+	if result.Log == "" {
+		return what
+	}
+	return what + "; log: " + result.Log
+}
+
+// announceFailure runs on_failure once per broken episode. An alert that
+// didn't go out stays in FailureAlert for the next tick.
+func announceFailure(j manifest.Job, js state.JobState, status, message string, now time.Time) state.JobState {
+	if runner.OnFailure(j, status, message) != nil {
+		js.FailureAlert = message
+		return js
+	}
+	js.FailureAlert, js.LastFailed = "", now.Format(time.RFC3339)
+	return js
+}
+
+// announceRecovery ends a broken episode. LastFailed survives a failed hook,
+// so the next good run tries again.
+func announceRecovery(j manifest.Job, js state.JobState, status string) state.JobState {
+	js.FailureAlert = ""
+	if js.LastFailed != "" && runner.OnRecovery(j, status) == nil {
+		js.LastFailed = ""
+	}
+	return js
 }
 
 func runOne(path, configDir string, args []string) int {
@@ -322,7 +378,12 @@ func runOne(path, configDir string, args []string) int {
 	}
 	normalizeFailure(&result)
 	last, _ := state.ParseRun(js.LastRun)
-	saveErr := saveJob(stateDir, name, recordRun(j, js, result, now, last))
+	js = recordRun(j, js, result, now, last)
+	// Whoever ran it by hand sees a failure; only a recovery needs the hook.
+	if !result.Broken() {
+		js = announceRecovery(j, js, result.Status)
+	}
+	saveErr := saveJob(stateDir, name, js)
 	if saveErr != nil {
 		fmt.Fprintln(os.Stderr, saveErr)
 	}
@@ -394,7 +455,7 @@ func blocked(js state.JobState, now time.Time, announced bool) state.JobState {
 
 func recordRun(j manifest.Job, js state.JobState, result runner.Result, started time.Time, last *time.Time) state.JobState {
 	count := 0
-	if j.Retries > 0 && result.Status != "ok" && last != nil && js.LastRunFailed() {
+	if j.Retries > 0 && result.Broken() && last != nil && js.LastRunFailed() {
 		boundary := j.Schedule.NextPeriod(last.In(started.Location()))
 		// Calendar runs belong to the period in which they complete. For
 		// every: schedules, starting on time qualifies the attempt as a retry.

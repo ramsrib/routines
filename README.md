@@ -59,6 +59,9 @@ manifest's directory, so job scripts can live next to it in the repo.
 ```toml
 on_blocked = 'notify-me "$ROUTINE_MESSAGE"'  # optional `sh -c` hook when a job is blocked (see below)
 
+on_failure = 'notify-me "$ROUTINE_NAME $ROUTINE_MESSAGE"'  # optional, when a job fails or times out
+on_recovery = 'clear-alert "$ROUTINE_NAME"'  # optional, when it works again
+
 [jobs.refresh-auth]
 owner = "infra"                 # optional: project the job belongs to; shown in list/status, scheduler ignores
 schedule = "daily"              # daily | every:<Go duration> | weekly:<weekday>
@@ -122,9 +125,24 @@ guard, so a guard that reads protected data can't hide a missing grant. A
 manual `routines run` is judged on the terminal's own grant; it prints the
 reason and leaves the job's state alone.
 
+### Broken jobs: `on_failure` and `on_recovery`
+
+A job that is killed at its timeout can't report it, so the manifest can. When
+a job exits non-zero or times out, the top-level `on_failure` command runs once,
+with `ROUTINE_NAME`, `ROUTINE_STATUS` (`fail` or `timeout`) and
+`ROUTINE_MESSAGE` (the reason and the log path). Later failures stay quiet until
+a good run, which runs `on_recovery` once and ends the episode. An `on_failure`
+that exits non-zero is tried again on the next tick. Failures of a manual
+`routines run` don't alert: you are looking at them.
+
+Exit code **10** means "I ran to the end and have already reported what I
+found". It shows as `reported` in `routines status`, and is neither retried nor
+treated as a failure.
+
 ## The job contract
 
-- Non-interactive; exit code = status; stdout/stderr captured to
+- Non-interactive; exit code = status (0 ok, 10 reported, anything else
+  broken); stdout/stderr captured to
   `~/.config/routines/logs/<name>/<timestamp>.log` (last 10 kept).
 - Environment: `ROUTINE_NAME`, `ROUTINE_TRIGGER` (`launchd`/`manual`/...),
   `ROUTINE_SCRATCH` (fresh per-run dir), `ROUTINE_LOG_DIR`.

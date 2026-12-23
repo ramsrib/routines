@@ -16,15 +16,21 @@ type JobState struct {
 	LastStatus    string `json:"last_status,omitempty"`
 	LastExit      int    `json:"last_exit"`
 	LastGuardSkip string `json:"last_guard_skip,omitempty"`
-	LastBlocked   string `json:"last_blocked,omitempty"` // when on_blocked announced the current blocked episode; a run clears it
+	LastBlocked   string `json:"last_blocked,omitempty"`  // when on_blocked announced the current blocked episode; a run clears it
+	LastFailed    string `json:"last_failed,omitempty"`   // when on_failure announced the current broken episode; on_recovery clears it
+	FailureAlert  string `json:"failure_alert,omitempty"` // on_failure message that has not gone out yet; the next tick retries it
 	RetryCount    int    `json:"retry_count,omitempty"`
 }
+
+// ReportedExit is the exit code of a job that ran to its end and has already
+// told its owner about whatever it found. It is not a failure.
+const ReportedExit = 10
 
 func (s JobState) LastRunFailed() bool {
 	// A guard skip or a block replaces the displayed status while preserving
 	// the last attempt's exit code. This also works for state written by older versions.
 	return s.LastStatus == "fail" || s.LastStatus == "timeout" ||
-		((s.LastStatus == "guard-skip" || s.LastStatus == "blocked") && s.LastExit != 0)
+		((s.LastStatus == "guard-skip" || s.LastStatus == "blocked") && s.LastExit != 0 && s.LastExit != ReportedExit)
 }
 
 type State struct {

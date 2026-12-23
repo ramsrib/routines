@@ -12,13 +12,19 @@ import (
 	"time"
 
 	"github.com/ramsrib/routines/internal/manifest"
+	"github.com/ramsrib/routines/internal/state"
 )
 
 type Result struct {
 	Status    string
 	ExitCode  int
 	Completed time.Time
+	Log       string // path of the captured output
 }
+
+// Broken reports whether the job failed or timed out. A job that ran and
+// reported a finding (exit 10) is not broken.
+func (r Result) Broken() bool { return r.Status == "fail" || r.Status == "timeout" }
 
 func Guard(job manifest.Job) bool {
 	if job.Guard == "" {
@@ -35,18 +41,33 @@ func Guard(job manifest.Job) bool {
 // not run because of message. The hook's output goes to stderr. An error means
 // the alert did not go out, so the caller tries again on the next tick.
 func OnBlocked(job manifest.Job, message string) error {
-	if job.OnBlocked == "" {
+	return hook(job, "on_blocked", job.OnBlocked, "blocked", message)
+}
+
+// OnFailure runs the manifest's on_failure hook for a job that failed or timed
+// out. Errors mean the same as for OnBlocked.
+func OnFailure(job manifest.Job, status, message string) error {
+	return hook(job, "on_failure", job.OnFailure, status, message)
+}
+
+// OnRecovery runs the manifest's on_recovery hook for a job that works again.
+func OnRecovery(job manifest.Job, status string) error {
+	return hook(job, "on_recovery", job.OnRecovery, status, "works again")
+}
+
+func hook(job manifest.Job, name, command, status, message string) error {
+	if command == "" {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", job.OnBlocked)
+	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = job.CWD
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
-	cmd.Env = append(os.Environ(), "ROUTINE_NAME="+job.Name, "ROUTINE_MESSAGE="+message)
+	cmd.Env = append(os.Environ(), "ROUTINE_NAME="+job.Name, "ROUTINE_STATUS="+status, "ROUTINE_MESSAGE="+message)
 	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "job %q: on_blocked: %v\n", job.Name, err)
+		fmt.Fprintf(os.Stderr, "job %q: %s: %v\n", job.Name, name, err)
 		return err
 	}
 	return nil
@@ -84,11 +105,11 @@ func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (
 	cmd.Env = append(os.Environ(), "ROUTINE_NAME="+job.Name, "ROUTINE_TRIGGER="+trigger, "ROUTINE_SCRATCH="+scratch, "ROUTINE_LOG_DIR="+logDir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
-		return Result{Status: "fail", ExitCode: 1, Completed: time.Now()}, err
+		return Result{Status: "fail", ExitCode: 1, Completed: time.Now(), Log: logPath}, err
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	result := Result{Status: "ok"}
+	result := Result{Status: "ok", Log: logPath}
 	select {
 	case runErr := <-done:
 		if runErr != nil {
@@ -96,6 +117,9 @@ func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (
 			result.ExitCode = 1
 			if ee, ok := runErr.(*exec.ExitError); ok {
 				result.ExitCode = ee.ExitCode()
+			}
+			if result.ExitCode == state.ReportedExit {
+				result.Status = "reported"
 			}
 		}
 	case <-ctx.Done():
