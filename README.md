@@ -186,3 +186,8 @@ works well; launchd coalesces a catch-up run after wake):
 `tick` logs skipped or failed jobs and exits 0. If a state update fails,
 `tick` reports the error and exits nonzero. State (last runs, lock) lives in
 `~/.local/state/routines/`.
+
+## Security
+
+Report a security problem privately, not in a public issue: see
+[SECURITY.md](SECURITY.md).

@@ -43,7 +43,8 @@ so it refuses while you have commits that are not pushed. Without a checkout,
 
 **A run that fails partway** is finished by running `make release` again. Before
 the tag exists it starts over; after that it publishes the draft or bumps the
-formula, whichever is missing. Releases are immutable: to fix a bad one, cut the
+formula, whichever is missing. Releases are immutable once published, and `v*`
+tags can't be moved or deleted (a tag ruleset): to fix a bad release, cut the
 next patch version.
 
 ## Secrets
