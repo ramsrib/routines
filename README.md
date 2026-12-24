@@ -27,12 +27,22 @@ Or from source, if you've cloned this repo to hack on it (requires Go):
 make install        # builds to ~/.local/bin/routines (override with PREFIX=...)
 ```
 
-On macOS, a job that needs Full Disk Access gets it through the `routines` binary, and macOS
-ties that grant to the binary's code signature. A plain Go build is ad-hoc signed and changes
-signature every build, so `make install` signs it when you give it an identity
-(`ROUTINES_CODESIGN_IDENTITY`, or `ROUTINES_CODESIGN_KEYCHAIN` holding a Developer ID or Apple
-Development certificate) and refuses to replace a certificate-signed binary with an unsigned build
-(`FORCE=1` overrides). Details: `scripts/install.sh`.
+The macOS binaries on GitHub and Homebrew are Developer ID signed and notarized by Apple.
+
+On macOS, a job that needs Full Disk Access gets it through the `routines` binary. macOS ties
+that grant to the binary's signature **and its path**, so keep both the same across upgrades.
+Homebrew installs each version in a new directory, so a grant made to its copy doesn't carry over.
+If your jobs need the grant, give it to a copy at a fixed path, and refresh that copy after each
+upgrade:
+
+```bash
+install -m 755 "$(brew --prefix)/bin/routines" ~/.local/bin/routines
+```
+
+A plain Go build is ad-hoc signed and changes signature every build, so `make install` signs it
+when you give it an identity (`ROUTINES_CODESIGN_IDENTITY`, or `ROUTINES_CODESIGN_KEYCHAIN` holding
+a Developer ID or Apple Development certificate) and refuses to replace a certificate-signed binary
+with an unsigned build (`FORCE=1` overrides). Details: `scripts/install.sh`.
 
 Then point a trigger at it (see [Trigger setup](#trigger-setup)).
 

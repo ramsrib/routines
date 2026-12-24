@@ -8,7 +8,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 # desktop platform the agents run on is fair game.
 PLATFORMS ?= darwin/arm64 darwin/amd64 linux/amd64 linux/arm64
 
-.PHONY: build install uninstall test check release clean
+.PHONY: build install uninstall test check release release-verify release-local clean
 
 build:
 	go build -trimpath -ldflags '$(LDFLAGS)' -o $(BIN) .
@@ -30,8 +30,18 @@ check: build test
 	./$(BIN) --version > /dev/null
 	@echo ok
 
-release: ## Cross-compile, package, tag, and publish (make release VERSION=v0.1.0)
-	@BINARY="$(BIN)" VERSION="$(VERSION)" PLATFORMS="$(PLATFORMS)" ./scripts/release.sh
+# Only a VERSION given by the caller: the default above is `git describe`.
+RELEASE_VERSION := $(if $(filter file,$(origin VERSION)),,$(VERSION))
+BUMP ?= patch
+
+release: ## Release on GitHub Actions: next version (BUMP=minor|major, or VERSION=v1.2.3), formula bumped
+	@BUMP="$(BUMP)" VERSION="$(RELEASE_VERSION)" ./scripts/gh-release.sh
+
+release-verify: ## GitHub dry run: build, sign, notarize, package the next version; publish nothing
+	@VERIFY=1 BUMP="$(BUMP)" VERSION="$(RELEASE_VERSION)" ./scripts/gh-release.sh
+
+release-local: ## Fallback: the same release from this Mac (Developer ID + NOTARY_* in the environment)
+	@BINARY="$(BIN)" BUMP="$(BUMP)" VERSION="$(RELEASE_VERSION)" PLATFORMS="$(PLATFORMS)" ./scripts/release.sh
 
 clean:
 	rm -rf $(BIN) dist

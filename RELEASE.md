@@ -1,59 +1,79 @@
 # Releasing routines
 
-Releases are cross-compiled static binaries published to
+Releases are static binaries for macOS and Linux, published to
 [GitHub Releases](https://github.com/ramsrib/routines/releases) as `.tar.gz`
 archives with a `SHA256SUMS` file, and installed via
-[Homebrew](https://github.com/ramsrib/homebrew-tap).
+[Homebrew](https://github.com/ramsrib/homebrew-tap). The macOS binaries are
+Developer ID signed and notarized by Apple.
 
 ```sh
-make release VERSION=v0.1.0
+make release                  # next patch after the last tag, released and the formula bumped
+make release BUMP=minor       # or major
+make release VERSION=v1.2.3   # exactly this version
+make release-verify           # build, sign, notarize, package the next version; publish nothing
 ```
 
-That one command preflights, builds every platform, packages, checksums, tags,
-and publishes. Everything below is detail.
+That one command runs the release on GitHub Actions and follows it to the end; no
+signing key is needed on the machine you run it from. It releases `origin/main`,
+so it refuses while you have commits that are not pushed. Without a checkout,
+`gh workflow run release -R ramsrib/routines` does the same (`-f bump=minor`,
+`-f version=v1.2.3`, `-f verify=true`).
 
-## Prerequisites
+## What a release does
 
-- Go (see `go.mod` for the required version)
-- The [GitHub CLI](https://cli.github.com) (`gh`), authenticated
-- Push access to the repo
+`.github/workflows/release.yml` runs `scripts/release.sh` on a GitHub-hosted Mac:
 
-## What `make release` does
+1. **Preflight.** The version is unused and follows the last tag
+   (`FORCE_VERSION=1` skips one deliberately, from a Mac); the tree is clean and
+   pushed, because a tag must name code others can fetch; the tests pass.
+2. **Build.** `CGO_ENABLED=0` binaries for each target in `PLATFORMS`, with
+   `-trimpath`: without it a binary embeds the build machine's absolute paths. The
+   script fails if any `/Users/` path survives.
+3. **Sign and notarize.** Both macOS binaries are signed as `com.ramsrib.routines`
+   with the same requirement `scripts/install.sh` uses, so macOS treats a released
+   binary and a locally signed one as the same program. A bare binary can't carry a
+   stapled ticket, so macOS checks notarization online.
+4. **Package.** One `.tar.gz` per platform (binary, README, LICENSE) and
+   `SHA256SUMS`. `make release-verify` stops here and keeps them as a run artifact
+   for 14 days.
+5. **Publish.** Uploads everything to a draft release, then pushes the tag and
+   publishes it, so nothing public is ever missing a file.
+6. **Formula.** `scripts/bump-formula.sh` sets `Formula/routines.rb` in the tap to
+   the new version and the sha256 of each archive as GitHub serves it, and pushes.
 
-1. **Preflight.** Refuses to run unless `VERSION` looks like `v1.2.3`, is unused,
-   and follows the previous tag; and unless the working tree is clean and pushed.
-   A tag is the permanent record of what shipped — it must name code others can
-   actually fetch. `FORCE_VERSION=1` deliberately skips a version.
-2. **Build.** Cross-compiles `CGO_ENABLED=0` binaries for each target in
-   `PLATFORMS`, with `-trimpath`. That flag is not cosmetic: without it the
-   binary embeds the build machine's absolute paths, which then ship to every
-   downloader. The script greps the artifacts for `/Users/` and fails if any
-   survive.
-3. **Package.** One `.tar.gz` per platform (binary + README + LICENSE), plus
-   `SHA256SUMS`.
-4. **Publish.** Tags, pushes the tag, and creates the GitHub release with
-   `--generate-notes`.
+**A run that fails partway** is finished by running `make release` again. Before
+the tag exists it starts over; after that it publishes the draft or bumps the
+formula, whichever is missing. Releases are immutable: to fix a bad one, cut the
+next patch version.
 
-`DRAFT=1 make release VERSION=v0.1.0` creates a draft release instead.
+## Secrets
 
-## After releasing — update Homebrew
+They live in the `release` environment, which only `main` may deploy to, so a
+workflow on another branch can't read them. The workflow refuses to run until all
+six are set.
 
-The formula in [`ramsrib/homebrew-tap`](https://github.com/ramsrib/homebrew-tap)
-pins a version and a sha256. Take both from the `SHA256SUMS` the release printed:
+| Secret | Value |
+|---|---|
+| `DEVELOPER_ID_P12` | the Developer ID Application identity (certificate and key) only, as `.p12`, base64 |
+| `DEVELOPER_ID_P12_PASSWORD` | the `.p12`'s password |
+| `NOTARY_KEY_P8` | the App Store Connect API key (`AuthKey_<id>.p8`) |
+| `NOTARY_KEY_ID` / `NOTARY_ISSUER` | its Key ID / Issuer ID |
+| `TAP_DEPLOY_KEY` | private half of the write deploy key "routines-release formula bump (CI)" on `ramsrib/homebrew-tap` |
 
-```sh
-cat dist/SHA256SUMS
-```
+**The Developer ID certificate expires 2027-02-01.** Binaries already released keep
+working (their signatures are timestamped), but releases fail until it is renewed
+and the two `DEVELOPER_ID_P12*` secrets are set again, with `--env release`. Then
+run `make release-verify`.
 
-Update `Formula/routines.rb` with the new `version` and the matching
-`sha256` for each platform, then push the tap. Verify:
+## Releasing from a Mac
 
-```sh
-brew update && brew upgrade routines && routines --version
-```
+`make release-local` runs the same script here. It needs the Developer ID
+certificate in the login keychain, `NOTARY_KEY_PATH`, `NOTARY_KEY_ID` and
+`NOTARY_ISSUER` in the environment, `gh`, and a clean checkout of
+`ramsrib/homebrew-tap` at `~/Projects/active/homebrew-tap` (or `TAP=`).
+`DRAFT=1` creates a draft and leaves the formula alone.
 
 ## Versioning
 
 Semantic versioning, `v`-prefixed. The version is compiled in via
 `-X main.version=`, so `routines --version` reports exactly what shipped.
-Releases are immutable: to fix a bad release, cut the next patch version.
