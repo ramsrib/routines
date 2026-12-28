@@ -1,0 +1,156 @@
+package main
+
+import (
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/ramsrib/routines/internal/state"
+)
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func TestInterruptStopsTheJob(t *testing.T) {
+	t.Parallel()
+	const hang = "#!/bin/sh\necho $$ > pid.new\nmv pid.new pid\nexec sleep 20\n"
+	for _, tt := range []struct {
+		name, body string
+		args       []string
+		sig        syscall.Signal
+	}{
+		{"manual run", "[jobs.a]\nschedule='daily'\nentrypoint='hang'\n", []string{"run", "a"}, syscall.SIGINT},
+		{"tick", "[jobs.a]\nschedule='daily'\nentrypoint='hang'\n[jobs.b]\nschedule='daily'\nentrypoint='mark'\n", []string{"tick"}, syscall.SIGTERM},
+		{"guard", "[jobs.a]\nschedule='daily'\nentrypoint='mark'\nguard='exec ./hang'\n", []string{"tick"}, syscall.SIGTERM},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir, cli := cliFixture(t, tt.body, map[string]string{"hang": hang, "mark": "#!/bin/sh\ntouch marked\n"})
+			cmd := cli(tt.args...)
+			// A shell's background job ignores SIGINT and passes that on. A
+			// signal this process handles is back to its default in the child.
+			handled := make(chan os.Signal, 1)
+			signal.Notify(handled, tt.sig)
+			err := cmd.Start()
+			signal.Stop(handled)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pidFile := filepath.Join(dir, "pid")
+			waitFor(t, "the job to start", func() bool { return exists(pidFile) })
+			b, err := os.ReadFile(pidFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+			if err := cmd.Process.Signal(tt.sig); err != nil {
+				t.Fatal(err)
+			}
+			_ = cmd.Wait()
+			if got, want := cmd.ProcessState.ExitCode(), 128+int(tt.sig); got != want {
+				t.Errorf("exit %d, want %d", got, want)
+			}
+			waitFor(t, "the job to stop", func() bool { return syscall.Kill(pid, 0) == syscall.ESRCH })
+			if exists(filepath.Join(dir, "marked")) {
+				t.Error("another job ran after the interrupt")
+			}
+			st, err := state.Load(filepath.Join(dir, ".local", "state", "routines", "state.json"))
+			if err != nil || len(st.Jobs) != 0 {
+				t.Errorf("an interrupted job should stay due, got %+v (%v)", st, err)
+			}
+		})
+	}
+}
+
+func TestStuckGuardDoesNotStopOtherJobs(t *testing.T) {
+	t.Parallel()
+	dir, cli := cliFixture(t, `[jobs.a]
+schedule = "daily"
+entrypoint = "job"
+guard = "sleep 20"
+timeout = "200ms"
+[jobs.b]
+schedule = "daily"
+entrypoint = "job"
+`, map[string]string{"job": "#!/bin/sh\ntouch ran-$ROUTINE_NAME\n"})
+	started := time.Now()
+	out, code := output(t, cli("tick"))
+	if code != 0 || time.Since(started) > 10*time.Second || !strings.Contains(out, "a: skip (guard: stopped at the job's 200ms timeout)") {
+		t.Errorf("exit %d after %v, output:\n%s", code, time.Since(started), out)
+	}
+	if exists(filepath.Join(dir, "ran-a")) || !exists(filepath.Join(dir, "ran-b")) {
+		t.Errorf("only b should run, output:\n%s", out)
+	}
+}
+
+func TestMissingCWDIsReported(t *testing.T) {
+	t.Parallel()
+	dir, cli := cliFixture(t, `on_failure = 'echo "$ROUTINE_MESSAGE" > alert'
+[jobs.a]
+schedule = "daily"
+entrypoint = "job"
+cwd = "gone"
+[jobs.guarded]
+schedule = "daily"
+entrypoint = "job"
+cwd = "gone"
+guard = "true"
+`, map[string]string{"job": "#!/bin/sh\n"})
+	out, _ := output(t, cli("tick"))
+	alert, err := os.ReadFile(filepath.Join(dir, "alert"))
+	if err != nil {
+		t.Fatalf("on_failure did not run: %v\n%s", err, out)
+	}
+	_, log, _ := strings.Cut(strings.TrimSpace(string(alert)), "log: ")
+	b, err := os.ReadFile(log)
+	if err != nil || !strings.Contains(string(b), "cwd: ") {
+		t.Errorf("the log should say why the job did not start, got %q (%v)", b, err)
+	}
+	if !strings.Contains(out, "guarded: skip (guard: cwd: ") {
+		t.Errorf("a guard that can't start should say why:\n%s", out)
+	}
+}
+
+func TestWindowIsCheckedWhenTheJobsTurnComes(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", dir)
+	path := filepath.Join(dir, "jobs.toml")
+	writeTestFile(t, path, `[jobs.a_slow]
+schedule = "daily"
+entrypoint = "slow"
+[jobs.b]
+schedule = "daily"
+window = "05:00-06:00"
+entrypoint = "job"
+`)
+	writeTestFile(t, filepath.Join(dir, "slow"), "#!/bin/sh\ntouch slow-done\n")
+	writeTestFile(t, filepath.Join(dir, "job"), "#!/bin/sh\ntouch ran\n")
+	start := time.Date(2026, time.July, 20, 5, 50, 0, 0, time.UTC)
+	clock := func() time.Time {
+		if exists(filepath.Join(dir, "slow-done")) {
+			return start.Add(3 * time.Hour)
+		}
+		return start
+	}
+	if code := tick(path, dir, nil, clock); code != 0 {
+		t.Fatalf("tick exited %d", code)
+	}
+	if exists(filepath.Join(dir, "ran")) {
+		t.Error("the job ran at 08:50, outside its 05:00-06:00 window")
+	}
+}

@@ -36,6 +36,7 @@ type rawManifest struct {
 
 type Job struct {
 	Name, Owner, ScheduleText, WindowText, CWD, Entrypoint, Guard, Isolation string
+	Dir                                                                      string // the manifest's directory
 	OnBlocked, OnFailure, OnRecovery                                         string // manifest-level hooks, copied to each job
 	Schedule                                                                 schedule.Schedule
 	Window                                                                   *schedule.Window
@@ -148,7 +149,7 @@ func makeJob(name string, r rawJob, dir string) (Job, error) {
 		cwd = filepath.Join(dir, cwd)
 	}
 	return Job{
-		Name: name, Owner: r.Owner, ScheduleText: r.Schedule, WindowText: r.Window,
+		Name: name, Dir: dir, Owner: r.Owner, ScheduleText: r.Schedule, WindowText: r.Window,
 		CWD: filepath.Clean(cwd), Entrypoint: filepath.Clean(entry), Guard: r.Guard,
 		Timeout: timeout, Grace: grace, Retries: r.Retries, RetryAfter: retryAfter,
 		Isolation: isolation, Requires: r.Requires, Enabled: enabled, Schedule: s, Window: w,

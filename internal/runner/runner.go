@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -27,15 +28,31 @@ type Result struct {
 // reported a finding (exit 10) is not broken.
 func (r Result) Broken() bool { return r.Status == "fail" || r.Status == "timeout" }
 
-func Guard(job manifest.Job) bool {
+// Interrupted means the dispatcher was told to stop while a guard or job ran.
+// The guard or job has been stopped too.
+type Interrupted struct{ Signal syscall.Signal }
+
+func (e Interrupted) Error() string { return "interrupted: " + e.Signal.String() }
+
+// Guard reports whether the job's guard lets it run. An error means the guard
+// gave no answer: it could not start, ran into the job's timeout, or was
+// Interrupted.
+func Guard(job manifest.Job) (bool, error) {
 	if job.Guard == "" {
-		return true
+		return true, nil
 	}
+	// Output goes to the null device. An io.Writer would make Wait block until
+	// every background child of the guard has closed it.
 	cmd := exec.Command("sh", "-c", job.Guard)
 	cmd.Dir = job.CWD
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	return cmd.Run() == nil
+	exitErr, timedOut, err := runGroup(cmd, job.Timeout, job.Grace, io.Discard)
+	if err != nil {
+		return false, err
+	}
+	if timedOut {
+		return false, fmt.Errorf("stopped at the job's %s timeout", job.Timeout)
+	}
+	return exitErr == nil, nil
 }
 
 // OnBlocked runs the manifest's on_blocked hook, if any, for a job that could
@@ -64,6 +81,10 @@ func hook(job manifest.Job, name, command, status, message string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = job.CWD
+	// A missing cwd breaks the job; it must not also silence the alert.
+	if _, err := os.Stat(cmd.Dir); err != nil {
+		cmd.Dir = job.Dir
+	}
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	cmd.Env = append(os.Environ(), "ROUTINE_NAME="+job.Name, "ROUTINE_STATUS="+status, "ROUTINE_MESSAGE="+message)
@@ -97,40 +118,69 @@ func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (
 		return Result{}, err
 	}
 	defer logFile.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), job.Timeout)
-	defer cancel()
 	cmd := exec.Command(job.Entrypoint)
 	cmd.Dir = job.CWD
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.Env = append(os.Environ(), "ROUTINE_NAME="+job.Name, "ROUTINE_TRIGGER="+trigger, "ROUTINE_SCRATCH="+scratch, "ROUTINE_LOG_DIR="+logDir)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	exitErr, timedOut, err := runGroup(cmd, job.Timeout, job.Grace, logFile)
+	if err != nil {
+		fmt.Fprintf(logFile, "\nroutines: %v\n", err)
 		return Result{Status: "fail", ExitCode: 1, Completed: time.Now(), Log: logPath}, err
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
 	result := Result{Status: "ok", Log: logPath}
-	select {
-	case runErr := <-done:
-		if runErr != nil {
-			result.Status = "fail"
-			result.ExitCode = 1
-			if ee, ok := runErr.(*exec.ExitError); ok {
-				result.ExitCode = ee.ExitCode()
-			}
-			if result.ExitCode == state.ReportedExit {
-				result.Status = "reported"
-			}
-		}
-	case <-ctx.Done():
-		terminateGroup(cmd.Process.Pid, job.Grace, done, logFile)
+	if timedOut {
 		result.Status, result.ExitCode = "timeout", 124
+	} else if exitErr != nil {
+		result.Status = "fail"
+		result.ExitCode = 1
+		if ee, ok := exitErr.(*exec.ExitError); ok {
+			result.ExitCode = ee.ExitCode()
+		}
+		if result.ExitCode == state.ReportedExit {
+			result.Status = "reported"
+		}
 	}
 	result.Completed = time.Now()
 	prune(logDir, 10, false)
 	prune(scratchBase, 10, true)
 	return result, nil
+}
+
+// runGroup runs cmd in its own process group and stops the whole group at the
+// timeout. A signal meant for the dispatcher (Ctrl-C, launchd unloading the
+// agent) does not reach that group, so runGroup stops it then as well and
+// returns Interrupted. Any other err means cmd did not start.
+func runGroup(cmd *exec.Cmd, timeout, grace time.Duration, log io.Writer) (exitErr error, timedOut bool, err error) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stop := make(chan os.Signal, 1)
+	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		if !signal.Ignored(sig) { // stay deaf to SIGHUP under nohup
+			signal.Notify(stop, sig)
+		}
+	}
+	defer signal.Stop(stop)
+	if err := cmd.Start(); err != nil {
+		// The start error blames the program when the directory is missing.
+		if _, dirErr := os.Stat(cmd.Dir); cmd.Dir != "" && dirErr != nil {
+			err = fmt.Errorf("cwd: %w", dirErr)
+		}
+		return nil, false, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case exitErr := <-done:
+		return exitErr, false, nil
+	case <-timer.C:
+		terminateGroup(cmd.Process.Pid, grace, done, log)
+		return nil, true, nil
+	case sig := <-stop:
+		terminateGroup(cmd.Process.Pid, grace, done, log)
+		return nil, false, Interrupted{Signal: sig.(syscall.Signal)}
+	}
 }
 
 func terminateGroup(pgid int, grace time.Duration, done <-chan error, log io.Writer) {

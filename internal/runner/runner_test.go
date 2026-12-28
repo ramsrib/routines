@@ -198,6 +198,15 @@ func TestPruneKeepsNewest(t *testing.T) {
 	}
 }
 
+func TestGuardDoesNotWaitForBackgroundChildren(t *testing.T) {
+	t.Parallel()
+	started := time.Now()
+	pass, err := Guard(manifest.Job{Guard: "sleep 3 & exit 0", CWD: t.TempDir(), Timeout: 10 * time.Second, Grace: time.Second})
+	if !pass || err != nil || time.Since(started) > 2*time.Second {
+		t.Errorf("Guard()=(%v, %v) after %v, want an immediate pass", pass, err, time.Since(started))
+	}
+}
+
 func TestPruneLeavesTheJobsOwnFiles(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

@@ -186,23 +186,35 @@ func tick(path, configDir string, args []string, clock func() time.Time) int {
 		return 0
 	}
 	defer lock.Close()
-	now := clock()
-	fmt.Printf("tick %s (trigger=%s)\n", now.Format(time.RFC3339), *trigger)
+	fmt.Printf("tick %s (trigger=%s)\n", clock().Format(time.RFC3339), *trigger)
 	for _, name := range names(m) {
 		j := m.Jobs[name]
 		if !j.Enabled {
 			fmt.Printf("%s: skip (disabled)\n", name)
 			continue
 		}
-		if err := tickJob(j, *trigger, configDir, stateDir, now, clock, *dry); err != nil {
+		if err := tickJob(j, *trigger, configDir, stateDir, clock, *dry); err != nil {
 			fmt.Fprintf(os.Stderr, "job %q: %v\n", name, err)
+			if code := interruptedExit(err); code != 0 {
+				return code
+			}
 			return 1
 		}
 	}
 	return 0
 }
 
-func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time.Time, clock func() time.Time, dry bool) error {
+// interruptedExit is the shell's exit code for a process stopped by a signal,
+// or 0 when err is something else.
+func interruptedExit(err error) int {
+	var stopped runner.Interrupted
+	if errors.As(err, &stopped) {
+		return 128 + int(stopped.Signal)
+	}
+	return 0
+}
+
+func tickJob(j manifest.Job, trigger, configDir, stateDir string, clock func() time.Time, dry bool) error {
 	if !dry {
 		lock, acquired, err := state.TryJobLock(stateDir, j.Name)
 		if err != nil {
@@ -225,10 +237,8 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 		fmt.Fprintf(os.Stderr, "warning: job %q state: %v\n", j.Name, err)
 	}
 	policy := retryPolicy(j, js)
-	runAt := tickStart
-	if j.Retries > 0 {
-		runAt = clock()
-	}
+	// Not the tick's start: jobs before this one may have taken hours.
+	runAt := clock()
 	if due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, policy); !due {
 		fmt.Printf("%s: skip (%s)\n", j.Name, reason)
 		if dry || js.FailureAlert == "" {
@@ -247,8 +257,12 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 		announced := js.LastBlocked != "" || runner.OnBlocked(j, message) == nil
 		return saveJob(stateDir, j.Name, blocked(js, runAt, announced))
 	}
-	if !runner.Guard(j) {
-		fmt.Printf("%s: skip (guard)\n", j.Name)
+	pass, guardErr := runner.Guard(j)
+	if interruptedExit(guardErr) != 0 {
+		return guardErr
+	}
+	if !pass {
+		fmt.Printf("%s: %s\n", j.Name, guardSkipText(guardErr))
 		return saveJob(stateDir, j.Name, guardSkip(retryAlert(j, js, runAt), runAt))
 	}
 	if j.Retries > 0 {
@@ -260,6 +274,9 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 	}
 	fmt.Printf("%s: run\n", j.Name)
 	result, runErr := runner.Run(j, trigger, configDir, stateDir, runAt)
+	if interruptedExit(runErr) != 0 {
+		return runErr // not recorded, so the job stays due
+	}
 	if runErr != nil {
 		fmt.Fprintf(os.Stderr, "job %q: %v\n", j.Name, runErr)
 	}
@@ -390,16 +407,27 @@ func runOne(path, configDir string, args []string) int {
 		fmt.Fprintf(os.Stderr, "%s: blocked (%s)\n", name, message)
 		return 1
 	}
-	if !*force && !runner.Guard(j) {
-		fmt.Printf("%s: skip (guard)\n", name)
-		if err := saveJob(stateDir, name, guardSkip(js, time.Now())); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
+	if !*force {
+		pass, guardErr := runner.Guard(j)
+		if code := interruptedExit(guardErr); code != 0 {
+			fmt.Fprintf(os.Stderr, "job %q: %v\n", name, guardErr)
+			return code
 		}
-		return 0
+		if !pass {
+			fmt.Printf("%s: %s\n", name, guardSkipText(guardErr))
+			if err := saveJob(stateDir, name, guardSkip(js, time.Now())); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			return 0
+		}
 	}
 	now := time.Now()
 	result, err := runner.Run(j, "manual", configDir, stateDir, now)
+	if code := interruptedExit(err); code != 0 {
+		fmt.Fprintf(os.Stderr, "job %q: %v\n", name, err)
+		return code
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
@@ -462,6 +490,14 @@ func saveJob(dir, name string, job state.JobState) error {
 
 func retryPolicy(j manifest.Job, js state.JobState) schedule.Retry {
 	return schedule.Retry{Limit: j.Retries, Count: js.RetryCount, After: j.RetryAfter, Failed: js.LastRunFailed()}
+}
+
+// guardSkipText tells a guard that said no from one that gave no answer.
+func guardSkipText(err error) string {
+	if err != nil {
+		return fmt.Sprintf("skip (guard: %v)", err)
+	}
+	return "skip (guard)"
 }
 
 func guardSkip(js state.JobState, now time.Time) state.JobState {

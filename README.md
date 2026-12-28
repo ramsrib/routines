@@ -79,7 +79,7 @@ window = "05:00-12:00"          # optional: only fire inside this local-time win
 cwd = "~"                       # optional working dir (default: manifest dir)
 entrypoint = "jobs/refresh-auth"  # executable; relative to the manifest dir
 guard = ""                      # optional `sh -c` command; non-zero exit → skip, retry next tick
-timeout = "5m"                  # default 10m
+timeout = "5m"                  # default 10m; also the limit for the guard
 grace = "15s"                   # time to clean up after SIGTERM (default 10s)
 retries = 2                     # extra attempts per period after a failure (default 0)
 retry_after = "30m"             # minimum delay after a failed attempt (default 1h)
@@ -92,6 +92,13 @@ enabled = true
 dispatcher sends SIGTERM to the job's process group and sends SIGKILL after
 `grace` if processes remain. The log records the signals sent, and the result
 is `timeout` with exit code 124 even if cleanup succeeds.
+
+A guard still running at `timeout` is stopped the same way. That, or a guard
+that can't start, counts as a skip, and the tick prints the reason.
+
+Stopping `routines` itself (Ctrl-C, or launchd unloading the agent) also stops
+the job it is running, with the same grace. That run is not recorded, so the
+job stays due, and `routines` exits with 128 plus the signal number.
 
 Keys `routines` doesn't know are ignored with a warning. The hooks below
 (`on_blocked`, `on_failure`, `on_recovery`) go above the first `[jobs.<name>]`
@@ -149,6 +156,8 @@ a good run, which runs `on_recovery` once and ends the episode (if that command
 fails, the next good run tries it again, and new failures stay quiet until then). An `on_failure`
 that exits non-zero is tried again on the next tick. Failures of a manual
 `routines run` don't alert: you are looking at them.
+
+Hooks run in the job's `cwd`, or in the manifest's directory if that is missing.
 
 Exit code **10** means "I ran to the end and have already reported what I
 found". It shows as `reported` in `routines status`, and is neither retried nor
