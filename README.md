@@ -195,7 +195,13 @@ works well; launchd coalesces a catch-up run after wake):
 </array>
 <key>RunAtLoad</key><true/>
 <key>StartInterval</key><integer>900</integer>
+<key>ExitTimeOut</key><integer>30</integer>
 ```
+
+`ExitTimeOut` is how long launchd waits for `routines` when the agent is
+unloaded. Keep it above your longest `grace`: after launchd's own 5 seconds it
+would kill `routines` before a slow job has stopped, and that job would go on
+running by itself.
 
 **Linux** — a systemd user timer (`OnStartupSec=1min`,
 `OnUnitActiveSec=15min`, `Persistent=true`) invoking
