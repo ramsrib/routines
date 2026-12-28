@@ -197,3 +197,54 @@ func TestPruneKeepsNewest(t *testing.T) {
 		t.Fatalf("expected only newest kept, got %v", entries)
 	}
 }
+
+func TestPruneLeavesTheJobsOwnFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	files := []string{"2026-01-01T10-00-00.log", "2026-01-01T11-00-00.000000001.log", "report-1.txt", "report-2.txt", "2026-01-01-report.log"}
+	for _, name := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prune(dir, 2, false)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(files) {
+		t.Fatalf("two run logs are within the limit and the rest belongs to the job, got %v", entries)
+	}
+}
+
+// Going west, a new run's local time is earlier than that of the runs before it.
+func TestPruneKeepsTheLatestRunWhenLocalTimeGoesBack(t *testing.T) {
+	t.Parallel()
+	for _, dirs := range []bool{false, true} {
+		dir := t.TempDir()
+		written := time.Now().Add(-time.Hour)
+		names := []string{"2026-01-01T17-00-00.log", "2026-01-01T17-15-00.log", "2026-01-01T14-30-00.log"}
+		for i, name := range names {
+			path := filepath.Join(dir, name)
+			var err error
+			if dirs {
+				err = os.Mkdir(path, 0700)
+			} else {
+				err = os.WriteFile(path, nil, 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := written.Add(time.Duration(i) * 15 * time.Minute)
+			if err := os.Chtimes(path, at, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		prune(dir, 2, dirs)
+		for i, name := range names {
+			if _, err := os.Stat(filepath.Join(dir, name)); (err == nil) != (i > 0) {
+				t.Errorf("dirs=%v: %s kept=%v, want only the oldest run removed", dirs, name, err == nil)
+			}
+		}
+	}
+}

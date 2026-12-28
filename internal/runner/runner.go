@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"syscall"
 	"time"
@@ -168,23 +169,38 @@ func signalGroup(pgid int, sig syscall.Signal, name string, log io.Writer) {
 	}
 }
 
+// runLog matches the logs Run creates. Jobs may keep files of their own in the
+// log directory.
+var runLog = regexp.MustCompile(`^\d{4}-\d\d-\d\d[T\d.-]*\.log$`)
+
+// prune keeps the most recently written run logs, or scratch directories.
+// Their names hold local time, which goes backwards when a clock change ends
+// or the machine travels west.
 func prune(dir string, keep int, dirs bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	var names []string
+	var found []os.FileInfo
 	for _, e := range entries {
-		if e.IsDir() == dirs {
-			names = append(names, e.Name())
+		if e.IsDir() != dirs || (!dirs && !runLog.MatchString(e.Name())) {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			found = append(found, info)
 		}
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(names)))
-	if len(names) <= keep {
+	sort.Slice(found, func(a, b int) bool {
+		if ta, tb := found[a].ModTime(), found[b].ModTime(); !ta.Equal(tb) {
+			return ta.After(tb)
+		}
+		return found[a].Name() > found[b].Name()
+	})
+	if len(found) <= keep {
 		return
 	}
-	for _, name := range names[keep:] {
-		path := filepath.Join(dir, name)
+	for _, info := range found[keep:] {
+		path := filepath.Join(dir, info.Name())
 		if dirs {
 			_ = os.RemoveAll(path)
 		} else {

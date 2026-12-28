@@ -154,7 +154,8 @@ treated as a failure.
 
 - Non-interactive; exit code = status (0 ok, 10 reported, anything else
   broken); stdout/stderr captured to
-  `~/.config/routines/logs/<name>/<timestamp>.log` (last 10 kept).
+  `~/.config/routines/logs/<name>/<timestamp>.log` (last 10 kept;
+  other files a job puts there are its own to clean up).
 - Environment: `ROUTINE_NAME`, `ROUTINE_TRIGGER` (`launchd`/`manual`/...),
   `ROUTINE_SCRATCH` (fresh per-run dir), `ROUTINE_LOG_DIR`.
 - Long work must detach itself (tmux, task queue, remote box) and return —
