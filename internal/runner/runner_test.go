@@ -95,7 +95,7 @@ func TestTerminateGroupWithChild(t *testing.T) {
 			const grace = 600 * time.Millisecond
 			var log bytes.Buffer
 			started := time.Now()
-			terminateGroup(leader.Pid, grace, leaderDone, &log)
+			terminateGroup(leader.Pid, t.TempDir(), grace, leaderDone, &log)
 			elapsed := time.Since(started)
 			if (elapsed >= grace) != tt.wantKill {
 				t.Errorf("elapsed %v with grace %v, want SIGKILL=%v", elapsed, grace, tt.wantKill)
@@ -203,7 +203,7 @@ func TestPruneKeepsNewest(t *testing.T) {
 func TestGuardDoesNotWaitForBackgroundChildren(t *testing.T) {
 	t.Parallel()
 	started := time.Now()
-	pass, err := Guard(manifest.Job{Guard: "sleep 3 & exit 0", CWD: t.TempDir(), Timeout: 10 * time.Second, Grace: time.Second})
+	pass, err := Guard(manifest.Job{Guard: "sleep 3 & exit 0", CWD: t.TempDir(), Timeout: 10 * time.Second, Grace: time.Second}, t.TempDir())
 	if !pass || err != nil || time.Since(started) > 2*time.Second {
 		t.Errorf("Guard()=(%v, %v) after %v, want an immediate pass", pass, err, time.Since(started))
 	}

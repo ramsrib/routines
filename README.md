@@ -100,6 +100,9 @@ Stopping `routines` itself (Ctrl-C, or launchd unloading the agent) also stops
 the job it is running, with the same grace. That run is not recorded, so the
 job stays due, and `routines` exits with 128 plus the signal number.
 
+A job started by another job with `routines run` is stopped along with it. The
+outer job's `grace` is the limit for both.
+
 Keys `routines` doesn't know are ignored with a warning. The hooks below
 (`on_blocked`, `on_failure`, `on_recovery`) go above the first `[jobs.<name>]`
 line: TOML makes anything after it part of that job.

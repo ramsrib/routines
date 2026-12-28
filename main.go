@@ -263,7 +263,7 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, clock func() t
 		announced := js.LastBlocked != "" || runner.OnBlocked(j, message) == nil
 		return saveJob(stateDir, j.Name, blocked(js, runAt, announced))
 	}
-	pass, guardErr := runner.Guard(j)
+	pass, guardErr := runner.Guard(j, stateDir)
 	if interruptedExit(guardErr) != 0 {
 		return guardErr
 	}
@@ -414,7 +414,7 @@ func runOne(path, configDir string, args []string) int {
 		return 1
 	}
 	if !*force {
-		pass, guardErr := runner.Guard(j)
+		pass, guardErr := runner.Guard(j, stateDir)
 		if code := interruptedExit(guardErr); code != 0 {
 			fmt.Fprintf(os.Stderr, "job %q: %v\n", name, guardErr)
 			return code

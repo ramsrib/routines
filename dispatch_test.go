@@ -30,10 +30,14 @@ func cliFixture(t *testing.T, body string, scripts map[string]string) (dir strin
 	for name, script := range scripts {
 		writeTestFile(t, filepath.Join(dir, name), script)
 	}
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	return dir, func(args ...string) *exec.Cmd {
-		cmd := exec.Command(os.Args[0], append([]string{"--manifest", path}, args...)...)
+		cmd := exec.Command(bin, append([]string{"--manifest", path}, args...)...)
 		cmd.Dir = dir
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "ROUTINES_TEST_CLI=1"}
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "ROUTINES_TEST_CLI=1", "ROUTINES_TEST_BIN=" + bin}
 		return cmd
 	}
 }

@@ -37,7 +37,7 @@ func (e Interrupted) Error() string { return "interrupted: " + e.Signal.String()
 // Guard reports whether the job's guard lets it run. An error means the guard
 // gave no answer: it could not start, ran into the job's timeout, or was
 // Interrupted.
-func Guard(job manifest.Job) (bool, error) {
+func Guard(job manifest.Job, stateDir string) (bool, error) {
 	if job.Guard == "" {
 		return true, nil
 	}
@@ -45,7 +45,7 @@ func Guard(job manifest.Job) (bool, error) {
 	// every background child of the guard has closed it.
 	cmd := exec.Command("sh", "-c", job.Guard)
 	cmd.Dir = job.CWD
-	exitErr, timedOut, err := runGroup(cmd, job.Timeout, job.Grace, io.Discard)
+	exitErr, timedOut, err := runGroup(cmd, stateDir, job.Timeout, job.Grace, io.Discard)
 	if err != nil {
 		return false, err
 	}
@@ -123,7 +123,7 @@ func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.Env = append(os.Environ(), "ROUTINE_NAME="+job.Name, "ROUTINE_TRIGGER="+trigger, "ROUTINE_SCRATCH="+scratch, "ROUTINE_LOG_DIR="+logDir)
-	exitErr, timedOut, err := runGroup(cmd, job.Timeout, job.Grace, logFile)
+	exitErr, timedOut, err := runGroup(cmd, stateDir, job.Timeout, job.Grace, logFile)
 	if err != nil {
 		fmt.Fprintf(logFile, "\nroutines: %v\n", err)
 		return Result{Status: "fail", ExitCode: 1, Completed: time.Now(), Log: logPath}, err
@@ -151,7 +151,7 @@ func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (
 // timeout. A signal meant for the dispatcher (Ctrl-C, launchd unloading the
 // agent) does not reach that group, so runGroup stops it then as well and
 // returns Interrupted. Any other err means cmd did not start.
-func runGroup(cmd *exec.Cmd, timeout, grace time.Duration, log io.Writer) (exitErr error, timedOut bool, err error) {
+func runGroup(cmd *exec.Cmd, stateDir string, timeout, grace time.Duration, log io.Writer) (exitErr error, timedOut bool, err error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stop := make(chan os.Signal, 1)
 	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
@@ -167,6 +167,13 @@ func runGroup(cmd *exec.Cmd, timeout, grace time.Duration, log io.Writer) (exitE
 		}
 		return nil, false, err
 	}
+	release, err := registerGroup(stateDir, cmd.Process.Pid)
+	if err != nil {
+		// Only a dispatcher around this one needs it; the job itself is fine.
+		fmt.Fprintf(os.Stderr, "warning: process group not registered: %v\n", err)
+		release = func() {}
+	}
+	defer release()
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	timer := time.NewTimer(timeout)
@@ -175,7 +182,7 @@ func runGroup(cmd *exec.Cmd, timeout, grace time.Duration, log io.Writer) (exitE
 	case exitErr := <-done:
 		return exitErr, false, nil
 	case <-timer.C:
-		terminateGroup(cmd.Process.Pid, grace, done, log)
+		terminateGroup(cmd.Process.Pid, stateDir, grace, done, log)
 		select {
 		case sig := <-stop: // it came during the cleanup
 			return nil, false, Interrupted{Signal: sig.(syscall.Signal)}
@@ -183,7 +190,7 @@ func runGroup(cmd *exec.Cmd, timeout, grace time.Duration, log io.Writer) (exitE
 			return nil, true, nil
 		}
 	case sig := <-stop:
-		terminateGroup(cmd.Process.Pid, grace, done, log)
+		terminateGroup(cmd.Process.Pid, stateDir, grace, done, log)
 		return nil, false, Interrupted{Signal: sig.(syscall.Signal)}
 	}
 }
@@ -198,7 +205,7 @@ func enterable(dir string) error {
 	return err
 }
 
-func terminateGroup(pgid int, grace time.Duration, done <-chan error, log io.Writer) {
+func terminateGroup(pgid int, stateDir string, grace time.Duration, done <-chan error, log io.Writer) {
 	signalGroup(pgid, syscall.SIGTERM, "SIGTERM", log)
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
@@ -213,13 +220,23 @@ func terminateGroup(pgid int, grace time.Duration, done <-chan error, log io.Wri
 			select {
 			case <-check.C:
 			case <-timer.C:
-				signalGroup(pgid, syscall.SIGKILL, "SIGKILL", log)
+				killGroups(pgid, stateDir, log)
 				return
 			}
 		}
 	case <-timer.C:
-		signalGroup(pgid, syscall.SIGKILL, "SIGKILL", log)
+		killGroups(pgid, stateDir, log)
 		<-done
+	}
+}
+
+// killGroups kills pgid and the groups of the jobs started inside it with
+// `routines run`: their dispatchers die here and can't stop them any more.
+func killGroups(pgid int, stateDir string, log io.Writer) {
+	nested := nestedGroups(stateDir, pgid)
+	signalGroup(pgid, syscall.SIGKILL, "SIGKILL", log)
+	for _, group := range nested {
+		signalGroup(group, syscall.SIGKILL, "SIGKILL", log)
 	}
 }
 
