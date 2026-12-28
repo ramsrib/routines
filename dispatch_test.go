@@ -1,0 +1,107 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestMain lets a test run this binary as the CLI. A process of its own can be
+// sent signals and has its own HOME, so such tests can run in parallel.
+func TestMain(m *testing.M) {
+	if os.Getenv("ROUTINES_TEST_CLI") == "1" {
+		os.Exit(runCLI(os.Args[1:]))
+	}
+	os.Exit(m.Run())
+}
+
+// cliFixture writes a manifest and its scripts to a temporary home and returns
+// a function that prepares a CLI call there.
+func cliFixture(t *testing.T, body string, scripts map[string]string) (dir string, cli func(args ...string) *exec.Cmd) {
+	t.Helper()
+	dir = t.TempDir()
+	path := filepath.Join(dir, "jobs.toml")
+	writeTestFile(t, path, strings.ReplaceAll(body, "DIR", dir))
+	for name, script := range scripts {
+		writeTestFile(t, filepath.Join(dir, name), script)
+	}
+	return dir, func(args ...string) *exec.Cmd {
+		cmd := exec.Command(os.Args[0], append([]string{"--manifest", path}, args...)...)
+		cmd.Dir = dir
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "ROUTINES_TEST_CLI=1"}
+		return cmd
+	}
+}
+
+func output(t *testing.T, cmd *exec.Cmd) (string, int) {
+	t.Helper()
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		t.Fatal(err)
+	}
+	return string(out), cmd.ProcessState.ExitCode()
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func TestTickExitCodeWhenNothingCanRun(t *testing.T) {
+	t.Parallel()
+	const good = "[jobs.a]\nschedule='daily'\nentrypoint='job'\n"
+	stateDir := filepath.Join(".local", "state", "routines")
+	for _, tt := range []struct {
+		name, body, blocker string // blocker: a directory where a lock file belongs, or a file for a directory
+		args                []string
+		want                int
+	}{
+		{"missing entrypoint", good + "[jobs.b]\nschedule='daily'\nentrypoint='gone'\n", "", nil, 1},
+		{"invalid manifest", "not toml [", "", nil, 1},
+		{"unknown flag", good, "", []string{"--trigerr", "x"}, 2},
+		{"help", good, "", []string{"--help"}, 0},
+		{"tick lock", good, "state.lock/", nil, 1},
+		{"job lock", good, "job_locks", nil, 1},
+		{"switched-off job without its script", good + "[jobs.b]\nschedule='daily'\nentrypoint='gone'\nenabled=false\n", "", nil, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir, cli := cliFixture(t, tt.body, map[string]string{"job": "#!/bin/sh\ntouch ran\n"})
+			if tt.blocker != "" {
+				path := filepath.Join(dir, stateDir, tt.blocker)
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if strings.HasSuffix(tt.blocker, "/") {
+					if err := os.MkdirAll(path, 0700); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					writeTestFile(t, path, "")
+				}
+			}
+			out, code := output(t, cli(append([]string{"tick"}, tt.args...)...))
+			if code != tt.want {
+				t.Errorf("exit %d, want %d:\n%s", code, tt.want, out)
+			}
+			if ran, want := exists(filepath.Join(dir, "ran")), tt.name == "switched-off job without its script"; ran != want {
+				t.Errorf("job a ran=%v, want %v:\n%s", ran, want, out)
+			}
+		})
+	}
+}
+
+func TestMisplacedHookIsReported(t *testing.T) {
+	t.Parallel()
+	_, cli := cliFixture(t, "[jobs.a]\nschedule='daily'\nentrypoint='job'\n\non_failure='true'\n", map[string]string{"job": "#!/bin/sh\nexit 1\n"})
+	for _, command := range []string{"tick", "list"} {
+		out, code := output(t, cli(command))
+		if code != 0 || !strings.Contains(out, "unknown key jobs.a.on_failure is ignored; put it above the first [jobs.<name>] line") {
+			t.Errorf("%s exited %d:\n%s", command, code, out)
+		}
+	}
+}

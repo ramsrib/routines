@@ -93,6 +93,10 @@ dispatcher sends SIGTERM to the job's process group and sends SIGKILL after
 `grace` if processes remain. The log records the signals sent, and the result
 is `timeout` with exit code 124 even if cleanup succeeds.
 
+Keys `routines` doesn't know are ignored with a warning. The hooks below
+(`on_blocked`, `on_failure`, `on_recovery`) go above the first `[jobs.<name>]`
+line: TOML makes anything after it part of that job.
+
 With `retries` enabled, a failed or timed-out job can run again on the first
 tick at or after `retry_after` from completion, within its window and before
 the next period starts. A guard skip leaves the retry pending without using
@@ -184,8 +188,9 @@ works well; launchd coalesces a catch-up run after wake):
 `OnUnitActiveSec=15min`, `Persistent=true`) invoking
 `routines tick --trigger systemd`.
 
-`tick` logs skipped or failed jobs and exits 0. If a state update fails,
-`tick` reports the error and exits nonzero. State (last runs, lock) lives in
+`tick` logs skipped or failed jobs and exits 0. If it can't do its work, because
+the manifest is invalid (an enabled job's `entrypoint` is missing, say) or a lock
+or state update fails, `tick` reports the error and exits nonzero. State (last runs, lock) lives in
 `~/.local/state/routines/`.
 
 ## Security

@@ -101,6 +101,9 @@ func load(path string) (*manifest.Manifest, int) {
 		fmt.Fprintln(os.Stderr, err)
 		return nil, 1
 	}
+	for _, warning := range m.Warnings {
+		fmt.Fprintln(os.Stderr, "warning: "+warning)
+	}
 	return m, 0
 }
 func names(m *manifest.Manifest) []string {
@@ -156,25 +159,27 @@ func tick(path, configDir string, args []string, clock func() time.Time) int {
 	dry := fs.Bool("dry-run", false, "print decisions only")
 	trigger := fs.String("trigger", "manual", "trigger label")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		if err == nil {
 			fs.Usage()
 		}
-		return 0
+		return 2
 	}
-	m, err := manifest.Load(path)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 0
+	m, code := load(path)
+	if code != 0 {
+		return code
 	}
 	stateDir, err := state.Dir()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return 0
+		return 1
 	}
 	lock, acquired, err := state.TryTickLock(stateDir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		return 0
+		return 1
 	}
 	if !acquired {
 		fmt.Println("another tick is running")
@@ -201,8 +206,7 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, tickStart time
 	if !dry {
 		lock, acquired, err := state.TryJobLock(stateDir, j.Name)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "job %q lock: %v\n", j.Name, err)
-			return nil
+			return fmt.Errorf("lock: %w", err)
 		}
 		if !acquired {
 			fmt.Printf("%s: skip (already running)\n", j.Name)

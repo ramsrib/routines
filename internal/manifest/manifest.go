@@ -49,6 +49,7 @@ type Job struct {
 type Manifest struct {
 	Path, Dir string
 	Jobs      map[string]Job
+	Warnings  []string // keys that were ignored
 }
 
 func Load(path string) (*Manifest, error) {
@@ -61,10 +62,19 @@ func Load(path string) (*Manifest, error) {
 		return nil, fmt.Errorf("manifest: %w", err)
 	}
 	var raw rawManifest
-	if _, err := toml.DecodeFile(resolved, &raw); err != nil {
+	meta, err := toml.DecodeFile(resolved, &raw)
+	if err != nil {
 		return nil, fmt.Errorf("manifest: %w", err)
 	}
 	m := &Manifest{Path: resolved, Dir: filepath.Dir(resolved), Jobs: make(map[string]Job)}
+	for _, key := range meta.Undecoded() {
+		warning := fmt.Sprintf("manifest: unknown key %s is ignored", key)
+		switch key[len(key)-1] {
+		case "on_blocked", "on_failure", "on_recovery":
+			warning += "; put it above the first [jobs.<name>] line"
+		}
+		m.Warnings = append(m.Warnings, warning)
+	}
 	for name, r := range raw.Jobs {
 		job, err := makeJob(name, r, m.Dir)
 		if err != nil {
@@ -117,25 +127,25 @@ func makeJob(name string, r rawJob, dir string) (Job, error) {
 	if !filepath.IsAbs(entry) {
 		entry = filepath.Join(dir, entry)
 	}
-	info, err := os.Stat(entry)
-	if err != nil {
-		return Job{}, fmt.Errorf("entrypoint %q: %w", entry, err)
-	}
-	if info.IsDir() {
-		return Job{}, fmt.Errorf("entrypoint %q is not a file", entry)
-	}
-	if info.Mode().Perm()&0111 == 0 {
-		return Job{}, fmt.Errorf("entrypoint %q is not executable", entry)
+	enabled := r.Enabled == nil || *r.Enabled
+	// A job that is switched off may have lost its script.
+	if enabled {
+		info, err := os.Stat(entry)
+		if err != nil {
+			return Job{}, fmt.Errorf("entrypoint %q: %w", entry, err)
+		}
+		if info.IsDir() {
+			return Job{}, fmt.Errorf("entrypoint %q is not a file", entry)
+		}
+		if info.Mode().Perm()&0111 == 0 {
+			return Job{}, fmt.Errorf("entrypoint %q is not executable", entry)
+		}
 	}
 	cwd := expandHome(r.CWD)
 	if cwd == "" {
 		cwd = dir
 	} else if !filepath.IsAbs(cwd) {
 		cwd = filepath.Join(dir, cwd)
-	}
-	enabled := true
-	if r.Enabled != nil {
-		enabled = *r.Enabled
 	}
 	return Job{
 		Name: name, Owner: r.Owner, ScheduleText: r.Schedule, WindowText: r.Window,
