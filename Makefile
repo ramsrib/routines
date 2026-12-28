@@ -26,7 +26,7 @@ test:
 	go test ./...
 
 check: build test
-	@files=$$(gofmt -l .); [ -z "$$files" ] || { echo "not gofmt-formatted: $$files" >&2; exit 1; }
+	@files=$$(gofmt -l .) || exit 1; [ -z "$$files" ] || { echo "not gofmt-formatted: $$files" >&2; exit 1; }
 	go vet ./...
 	./$(BIN) --version > /dev/null
 	@echo ok

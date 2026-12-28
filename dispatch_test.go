@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,5 +105,20 @@ func TestMisplacedHookIsReported(t *testing.T) {
 		if code != 0 || !strings.Contains(out, "unknown key jobs.a.on_failure is ignored; put it above the first [jobs.<name>] line") {
 			t.Errorf("%s exited %d:\n%s", command, code, out)
 		}
+	}
+}
+
+func TestOneJobsLockErrorLeavesTheOthersRunning(t *testing.T) {
+	t.Parallel()
+	dir, cli := cliFixture(t, "[jobs.a]\nschedule='daily'\nentrypoint='job'\n[jobs.b]\nschedule='daily'\nentrypoint='job'\n",
+		map[string]string{"job": "#!/bin/sh\ntouch ran-$ROUTINE_NAME\n"})
+	// A directory where the lock file of job a belongs.
+	lock := fmt.Sprintf("%x.lock", sha256.Sum256([]byte("a")))
+	if err := os.MkdirAll(filepath.Join(dir, ".local", "state", "routines", "job_locks", lock), 0700); err != nil {
+		t.Fatal(err)
+	}
+	out, code := output(t, cli("tick"))
+	if code != 1 || exists(filepath.Join(dir, "ran-a")) || !exists(filepath.Join(dir, "ran-b")) {
+		t.Errorf("exit %d, want 1 with only b run:\n%s", code, out)
 	}
 }

@@ -81,8 +81,8 @@ func hook(job manifest.Job, name, command, status, message string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = job.CWD
-	// A missing cwd breaks the job; it must not also silence the alert.
-	if _, err := os.Stat(cmd.Dir); err != nil {
+	// An unusable cwd breaks the job; it must not also silence the alert.
+	if enterable(cmd.Dir) != nil {
 		cmd.Dir = job.Dir
 	}
 	cmd.Stdout = os.Stderr
@@ -161,8 +161,8 @@ func runGroup(cmd *exec.Cmd, timeout, grace time.Duration, log io.Writer) (exitE
 	}
 	defer signal.Stop(stop)
 	if err := cmd.Start(); err != nil {
-		// The start error blames the program when the directory is missing.
-		if _, dirErr := os.Stat(cmd.Dir); cmd.Dir != "" && dirErr != nil {
+		// The start error blames the program when the directory is the problem.
+		if dirErr := enterable(cmd.Dir); dirErr != nil {
 			err = fmt.Errorf("cwd: %w", dirErr)
 		}
 		return nil, false, err
@@ -176,11 +176,26 @@ func runGroup(cmd *exec.Cmd, timeout, grace time.Duration, log io.Writer) (exitE
 		return exitErr, false, nil
 	case <-timer.C:
 		terminateGroup(cmd.Process.Pid, grace, done, log)
-		return nil, true, nil
+		select {
+		case sig := <-stop: // it came during the cleanup
+			return nil, false, Interrupted{Signal: sig.(syscall.Signal)}
+		default:
+			return nil, true, nil
+		}
 	case sig := <-stop:
 		terminateGroup(cmd.Process.Pid, grace, done, log)
 		return nil, false, Interrupted{Signal: sig.(syscall.Signal)}
 	}
+}
+
+// enterable reports why a process can't start in dir. The trailing "/." makes
+// Stat need the same search permission that entering the directory does.
+func enterable(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	_, err := os.Stat(dir + "/.")
+	return err
 }
 
 func terminateGroup(pgid int, grace time.Duration, done <-chan error, log io.Writer) {
@@ -221,7 +236,7 @@ func signalGroup(pgid int, sig syscall.Signal, name string, log io.Writer) {
 
 // runLog matches the logs Run creates. Jobs may keep files of their own in the
 // log directory.
-var runLog = regexp.MustCompile(`^\d{4}-\d\d-\d\d[T\d.-]*\.log$`)
+var runLog = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d(\.\d{9})?\.log$`)
 
 // prune keeps the most recently written run logs, or scratch directories.
 // Their names hold local time, which goes backwards when a clock change ends

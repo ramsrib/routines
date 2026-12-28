@@ -195,14 +195,20 @@ func tick(path, configDir string, args []string, clock func() time.Time) int {
 		}
 		if err := tickJob(j, *trigger, configDir, stateDir, clock, *dry); err != nil {
 			fmt.Fprintf(os.Stderr, "job %q: %v\n", name, err)
+			if errors.Is(err, errJobLock) { // the other jobs can still run
+				code = 1
+				continue
+			}
 			if code := interruptedExit(err); code != 0 {
 				return code
 			}
 			return 1
 		}
 	}
-	return 0
+	return code
 }
+
+var errJobLock = errors.New("lock")
 
 // interruptedExit is the shell's exit code for a process stopped by a signal,
 // or 0 when err is something else.
@@ -218,7 +224,7 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, clock func() t
 	if !dry {
 		lock, acquired, err := state.TryJobLock(stateDir, j.Name)
 		if err != nil {
-			return fmt.Errorf("lock: %w", err)
+			return fmt.Errorf("%w: %w", errJobLock, err)
 		}
 		if !acquired {
 			fmt.Printf("%s: skip (already running)\n", j.Name)

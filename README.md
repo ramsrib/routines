@@ -157,7 +157,8 @@ fails, the next good run tries it again, and new failures stay quiet until then)
 that exits non-zero is tried again on the next tick. Failures of a manual
 `routines run` don't alert: you are looking at them.
 
-Hooks run in the job's `cwd`, or in the manifest's directory if that is missing.
+Hooks run in the job's `cwd`, or in the manifest's directory if that is missing
+or can't be entered.
 
 Exit code **10** means "I ran to the end and have already reported what I
 found". It shows as `reported` in `routines status`, and is neither retried nor

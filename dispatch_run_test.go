@@ -25,6 +25,8 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 func TestInterruptStopsTheJob(t *testing.T) {
 	t.Parallel()
 	const hang = "#!/bin/sh\necho $$ > pid.new\nmv pid.new pid\nexec sleep 20\n"
+	// Names its pid only once the timeout has stopped it.
+	const cleanup = "#!/bin/sh\ntrap 'echo $$ > pid.new; mv pid.new pid; sleep 1; exit 0' TERM\nwhile :; do sleep 0.05; done\n"
 	for _, tt := range []struct {
 		name, body string
 		args       []string
@@ -33,10 +35,11 @@ func TestInterruptStopsTheJob(t *testing.T) {
 		{"manual run", "[jobs.a]\nschedule='daily'\nentrypoint='hang'\n", []string{"run", "a"}, syscall.SIGINT},
 		{"tick", "[jobs.a]\nschedule='daily'\nentrypoint='hang'\n[jobs.b]\nschedule='daily'\nentrypoint='mark'\n", []string{"tick"}, syscall.SIGTERM},
 		{"guard", "[jobs.a]\nschedule='daily'\nentrypoint='mark'\nguard='exec ./hang'\n", []string{"tick"}, syscall.SIGTERM},
+		{"cleanup after a timeout", "[jobs.a]\nschedule='daily'\nentrypoint='cleanup'\ntimeout='1s'\n[jobs.b]\nschedule='daily'\nentrypoint='mark'\n", []string{"tick"}, syscall.SIGTERM},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			dir, cli := cliFixture(t, tt.body, map[string]string{"hang": hang, "mark": "#!/bin/sh\ntouch marked\n"})
+			dir, cli := cliFixture(t, tt.body, map[string]string{"hang": hang, "cleanup": cleanup, "mark": "#!/bin/sh\ntouch marked\n"})
 			cmd := cli(tt.args...)
 			// A shell's background job ignores SIGINT and passes that on. A
 			// signal this process handles is back to its default in the child.
@@ -98,7 +101,22 @@ entrypoint = "job"
 	}
 }
 
-func TestMissingCWDIsReported(t *testing.T) {
+func TestUnusableCWDIsReported(t *testing.T) {
+	t.Parallel()
+	t.Run("missing", func(t *testing.T) { testUnusableCWD(t, func(string) {}) })
+	t.Run("can't be entered", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can enter any directory")
+		}
+		testUnusableCWD(t, func(cwd string) {
+			if err := os.Mkdir(cwd, 0600); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+
+func testUnusableCWD(t *testing.T, prepare func(cwd string)) {
 	t.Parallel()
 	dir, cli := cliFixture(t, `on_failure = 'echo "$ROUTINE_MESSAGE" > alert'
 [jobs.a]
@@ -111,6 +129,7 @@ entrypoint = "job"
 cwd = "gone"
 guard = "true"
 `, map[string]string{"job": "#!/bin/sh\n"})
+	prepare(filepath.Join(dir, "gone"))
 	out, _ := output(t, cli("tick"))
 	alert, err := os.ReadFile(filepath.Join(dir, "alert"))
 	if err != nil {

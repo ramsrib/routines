@@ -41,6 +41,7 @@ while :; do sleep 1; done
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			entry := filepath.Join(dir, "job")
 			if err := os.WriteFile(entry, []byte("#!/bin/sh\n"+tt.script), 0700); err != nil {
@@ -48,7 +49,8 @@ while :; do sleep 1; done
 			}
 			job := manifest.Job{
 				Name: "job", Entrypoint: entry, CWD: dir,
-				Timeout: 300 * time.Millisecond, Grace: 500 * time.Millisecond,
+				Timeout: time.Second, // enough for a busy machine to set the traps
+				Grace:   500 * time.Millisecond,
 			}
 			started := time.Now()
 			result, err := Run(job, "manual", dir, dir, started)
@@ -164,7 +166,7 @@ func TestPrune(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			for i := 0; i < tt.files; i++ {
-				name := filepath.Join(dir, "2026-01-0"+string(rune('1'+i))+".log")
+				name := filepath.Join(dir, "2026-01-0"+string(rune('1'+i))+"T10-00-00.log")
 				if err := os.WriteFile(name, []byte("x"), 0o644); err != nil {
 					t.Fatal(err)
 				}
@@ -183,7 +185,7 @@ func TestPrune(t *testing.T) {
 
 func TestPruneKeepsNewest(t *testing.T) {
 	dir := t.TempDir()
-	for _, name := range []string{"2026-01-01.log", "2026-01-02.log", "2026-01-03.log"} {
+	for _, name := range []string{"2026-01-01T10-00-00.log", "2026-01-02T10-00-00.log", "2026-01-03T10-00-00.log"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -193,7 +195,7 @@ func TestPruneKeepsNewest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "2026-01-03.log" {
+	if len(entries) != 1 || entries[0].Name() != "2026-01-03T10-00-00.log" {
 		t.Fatalf("expected only newest kept, got %v", entries)
 	}
 }
@@ -210,7 +212,7 @@ func TestGuardDoesNotWaitForBackgroundChildren(t *testing.T) {
 func TestPruneLeavesTheJobsOwnFiles(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	files := []string{"2026-01-01T10-00-00.log", "2026-01-01T11-00-00.000000001.log", "report-1.txt", "report-2.txt", "2026-01-01-report.log"}
+	files := []string{"2026-01-01T10-00-00.log", "2026-01-01T11-00-00.000000001.log", "report-1.txt", "2026-01-01-report.log", "2026-01-01.log"}
 	for _, name := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
 			t.Fatal(err)

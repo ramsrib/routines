@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,12 +20,16 @@ func TestMakeCheckRejectsUnformattedCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for code, wantOK := range map[string]bool{"package x\n": true, "package   x\n": false} {
-		t.Run(fmt.Sprintf("formatted=%v", wantOK), func(t *testing.T) {
+	for _, tt := range []struct{ name, code, want string }{
+		{"formatted", "package x\n", ""},
+		{"unformatted", "package   x\n", "not gofmt-formatted: x.go"},
+		{"syntax error", "package\n", "x.go:1:"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
 			writeTestFile(t, filepath.Join(dir, "Makefile"), string(makefile))
-			writeTestFile(t, filepath.Join(dir, "x.go"), code)
+			writeTestFile(t, filepath.Join(dir, "x.go"), tt.code)
 			// Stand-ins for the toolchain and the binary it would build.
 			writeTestFile(t, filepath.Join(dir, "go"), "#!/bin/sh\n")
 			writeTestFile(t, filepath.Join(dir, "routines"), "#!/bin/sh\n")
@@ -35,7 +38,7 @@ func TestMakeCheckRejectsUnformattedCode(t *testing.T) {
 			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			var out bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &out, &out
-			if err := cmd.Run(); (err == nil) != wantOK || strings.Contains(out.String(), "not gofmt-formatted: x.go") == wantOK {
+			if err := cmd.Run(); (err == nil) != (tt.want == "") || !strings.Contains(out.String(), tt.want) {
 				t.Errorf("make check: %v\n%s", err, &out)
 			}
 		})
