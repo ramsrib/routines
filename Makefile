@@ -17,10 +17,10 @@ build:
 # replace a certificate-signed binary with an unsigned one: that would drop its Full
 # Disk Access grant (scripts/install.sh).
 install: build
-	@./scripts/install.sh $(BIN) $(BINDIR)/$(BIN)
+	@./scripts/install.sh "$(BIN)" "$(BINDIR)/$(BIN)"
 
 uninstall:
-	rm -f $(BINDIR)/$(BIN)
+	rm -f "$(BINDIR)/$(BIN)"
 
 test:
 	go test ./...

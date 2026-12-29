@@ -39,6 +39,15 @@ SIGN_ID="com.ramsrib.routines"   # as in scripts/install.sh
 PLATFORMS="${PLATFORMS:-darwin/arm64 darwin/amd64 linux/amd64 linux/arm64}"
 OUT="$ROOT/dist"
 
+# The formula names an archive for each of these, and a published release can't
+# gain one later. A verify run may build fewer.
+if [[ -z "${VERIFY:-}" ]]; then
+  for platform in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+    [[ " $PLATFORMS " == *" $platform "* ]] \
+      || { echo "error: a release needs every platform; PLATFORMS lacks $platform (VERIFY=1 builds a subset)" >&2; exit 1; }
+  done
+fi
+
 command -v gh >/dev/null || { echo "error: gh CLI required" >&2; exit 1; }
 
 # Every release is signed and notarized, so find out now what is missing.

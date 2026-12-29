@@ -28,7 +28,9 @@ so it refuses while you have commits that are not pushed. Without a checkout,
    pushed, because a tag must name code others can fetch; the tests pass.
 2. **Build.** `CGO_ENABLED=0` binaries for each target in `PLATFORMS`, with
    `-trimpath`: without it a binary embeds the build machine's absolute paths. The
-   script fails if any `/Users/` path survives.
+   script fails if any `/Users/` path survives. Only a run that
+   stops after packaging (`VERIFY=1`) may build fewer targets: the formula needs all
+   four archives.
 3. **Sign and notarize.** Both macOS binaries are signed as `com.ramsrib.routines`
    with the same requirement `scripts/install.sh` uses, so macOS treats a released
    binary and a locally signed one as the same program. A bare binary can't carry a
