@@ -106,6 +106,20 @@ func load(path string) (*manifest.Manifest, int) {
 	}
 	return m, 0
 }
+
+// entrypointErrors prints the enabled jobs that have lost their script and
+// returns the exit code: 1 if there are any.
+func entrypointErrors(m *manifest.Manifest) int {
+	code := 0
+	for _, name := range names(m) {
+		if err := m.Jobs[name].EntrypointErr; err != nil {
+			fmt.Fprintf(os.Stderr, "job %q: %v\n", name, err)
+			code = 1
+		}
+	}
+	return code
+}
+
 func names(m *manifest.Manifest) []string {
 	out := make([]string, 0, len(m.Jobs))
 	for name := range m.Jobs {
@@ -150,7 +164,7 @@ func list(path string, out io.Writer) int {
 		fmt.Fprintln(w)
 	}
 	_ = w.Flush()
-	return 0
+	return entrypointErrors(m)
 }
 
 func tick(path, configDir string, args []string, clock func() time.Time) int {
@@ -187,6 +201,7 @@ func tick(path, configDir string, args []string, clock func() time.Time) int {
 	}
 	defer lock.Close()
 	fmt.Printf("tick %s (trigger=%s)\n", clock().Format(time.RFC3339), *trigger)
+	code = entrypointErrors(m) // when due, such a job fails and alerts like any other
 	for _, name := range names(m) {
 		j := m.Jobs[name]
 		if !j.Enabled {
@@ -245,12 +260,15 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, clock func() t
 	policy := retryPolicy(j, js)
 	// Not the tick's start: jobs before this one may have taken hours.
 	runAt := clock()
-	if due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, policy); !due {
+	skip := func(reason string) error {
 		fmt.Printf("%s: skip (%s)\n", j.Name, reason)
 		if dry || js.FailureAlert == "" {
 			return nil
 		}
 		return saveJob(stateDir, j.Name, retryAlert(j, js, runAt))
+	}
+	if due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, policy); !due {
+		return skip(reason)
 	}
 	if dry {
 		fmt.Printf("%s: run\n", j.Name)
@@ -271,12 +289,10 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, clock func() t
 		fmt.Printf("%s: %s\n", j.Name, guardSkipText(guardErr))
 		return saveJob(stateDir, j.Name, guardSkip(retryAlert(j, js, runAt), runAt))
 	}
-	if j.Retries > 0 {
-		runAt = clock()
-		if due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, policy); !due {
-			fmt.Printf("%s: skip (%s)\n", j.Name, reason)
-			return nil
-		}
+	// The guard took time too.
+	runAt = clock()
+	if due, reason := schedule.Due(j.Schedule, j.Window, runAt, last, policy); !due {
+		return skip(reason)
 	}
 	fmt.Printf("%s: run\n", j.Name)
 	result, runErr := runner.Run(j, trigger, configDir, stateDir, runAt)
@@ -291,7 +307,7 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, clock func() t
 	// Record the run before the hook: a hook that hangs or a tick killed
 	// meanwhile must not make the job run again.
 	if result.Broken() && js.LastFailed == "" && j.OnFailure != "" {
-		js.FailureAlert = failureMessage(j, result)
+		js.FailureAlert, js.AlertStatus = failureMessage(j, result), result.Status
 	}
 	if err := saveJob(stateDir, j.Name, js); err != nil {
 		return err
@@ -300,7 +316,7 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, clock func() t
 		if js.FailureAlert == "" {
 			return nil
 		}
-		js = announceFailure(j, js, result.Status, js.FailureAlert, result.Completed)
+		js = announceFailure(j, js, result.Completed)
 	} else {
 		js = announceRecovery(j, js, result.Status)
 	}
@@ -337,28 +353,29 @@ func retryAlert(j manifest.Job, js state.JobState, now time.Time) state.JobState
 	if js.FailureAlert == "" {
 		return js
 	}
-	status := "fail"
-	if js.LastExit == 124 {
-		status = "timeout"
+	if js.AlertStatus == "" { // saved by a version that didn't keep it
+		js.AlertStatus = "fail"
+		if js.LastExit == 124 {
+			js.AlertStatus = "timeout"
+		}
 	}
-	return announceFailure(j, js, status, js.FailureAlert, now)
+	return announceFailure(j, js, now)
 }
 
-// announceFailure runs on_failure once per broken episode. An alert that
-// didn't go out stays in FailureAlert for the next tick.
-func announceFailure(j manifest.Job, js state.JobState, status, message string, now time.Time) state.JobState {
-	if runner.OnFailure(j, status, message) != nil {
-		js.FailureAlert = message
+// announceFailure sends js.FailureAlert with on_failure, once per broken episode.
+// An alert that didn't go out stays there for the next tick.
+func announceFailure(j manifest.Job, js state.JobState, now time.Time) state.JobState {
+	if runner.OnFailure(j, js.AlertStatus, js.FailureAlert) != nil {
 		return js
 	}
-	js.FailureAlert, js.LastFailed = "", now.Format(time.RFC3339)
+	js.FailureAlert, js.AlertStatus, js.LastFailed = "", "", now.Format(time.RFC3339)
 	return js
 }
 
 // announceRecovery ends a broken episode. LastFailed survives a failed hook,
 // so the next good run tries again.
 func announceRecovery(j manifest.Job, js state.JobState, status string) state.JobState {
-	js.FailureAlert = ""
+	js.FailureAlert, js.AlertStatus = "", ""
 	if js.LastFailed != "" && runner.OnRecovery(j, status) == nil {
 		js.LastFailed = ""
 	}
@@ -423,6 +440,9 @@ func runOne(path, configDir string, args []string) int {
 			fmt.Printf("%s: %s\n", name, guardSkipText(guardErr))
 			if err := saveJob(stateDir, name, guardSkip(js, time.Now())); err != nil {
 				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			if guardErr != nil { // no answer is not a no
 				return 1
 			}
 			return 0
@@ -586,7 +606,7 @@ func status(path string, out io.Writer) int {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", name, ownerText(j), shown, statusText, exitText, nextDueText(j, now, last, js, false))
 	}
 	_ = w.Flush()
-	return 0
+	return entrypointErrors(m)
 }
 
 // statusTimeFormat renders local time with an explicit zone so both status

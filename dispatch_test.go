@@ -66,7 +66,6 @@ func TestTickExitCodeWhenNothingCanRun(t *testing.T) {
 		args                []string
 		want                int
 	}{
-		{"missing entrypoint", good + "[jobs.b]\nschedule='daily'\nentrypoint='gone'\n", "", nil, 1},
 		{"invalid manifest", "not toml [", "", nil, 1},
 		{"unknown flag", good, "", []string{"--trigerr", "x"}, 2},
 		{"help", good, "", []string{"--help"}, 0},
@@ -98,6 +97,34 @@ func TestTickExitCodeWhenNothingCanRun(t *testing.T) {
 				t.Errorf("job a ran=%v, want %v:\n%s", ran, want, out)
 			}
 		})
+	}
+}
+
+func TestMissingScriptFailsOnlyItsJob(t *testing.T) {
+	t.Parallel()
+	dir, cli := cliFixture(t, `on_failure = 'echo "$ROUTINE_NAME" >> alerts'
+[jobs.broken]
+schedule = "daily"
+entrypoint = "gone"
+[jobs.good]
+schedule = "daily"
+entrypoint = "job"
+`, map[string]string{"job": "#!/bin/sh\ntouch ran\n"})
+	for range 2 { // the second tick has nothing due but the manifest is still broken
+		if out, code := output(t, cli("tick")); code != 1 || !strings.Contains(out, `job "broken": entrypoint `) {
+			t.Errorf("exit %d, want 1 and the reason:\n%s", code, out)
+		}
+	}
+	if !exists(filepath.Join(dir, "ran")) {
+		t.Error("the other job did not run")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "alerts")); string(b) != "broken\n" {
+		t.Errorf("want one alert about the broken job, got %q", b)
+	}
+	for _, command := range []string{"list", "status"} {
+		if out, code := output(t, cli(command)); code != 1 || !strings.Contains(out, "good ") {
+			t.Errorf("%s: exit %d, want 1 with the jobs shown:\n%s", command, code, out)
+		}
 	}
 }
 

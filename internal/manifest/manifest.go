@@ -37,6 +37,7 @@ type rawManifest struct {
 type Job struct {
 	Name, Owner, ScheduleText, WindowText, CWD, Entrypoint, Guard, Isolation string
 	Dir                                                                      string // the manifest's directory
+	EntrypointErr                                                            error  // why the entrypoint of an enabled job can't run
 	OnBlocked, OnFailure, OnRecovery                                         string // manifest-level hooks, copied to each job
 	Schedule                                                                 schedule.Schedule
 	Window                                                                   *schedule.Window
@@ -129,18 +130,11 @@ func makeJob(name string, r rawJob, dir string) (Job, error) {
 		entry = filepath.Join(dir, entry)
 	}
 	enabled := r.Enabled == nil || *r.Enabled
-	// A job that is switched off may have lost its script.
+	// A lost script breaks its own job, not the manifest, and a job that is
+	// switched off may do without.
+	var entryErr error
 	if enabled {
-		info, err := os.Stat(entry)
-		if err != nil {
-			return Job{}, fmt.Errorf("entrypoint %q: %w", entry, err)
-		}
-		if info.IsDir() {
-			return Job{}, fmt.Errorf("entrypoint %q is not a file", entry)
-		}
-		if info.Mode().Perm()&0111 == 0 {
-			return Job{}, fmt.Errorf("entrypoint %q is not executable", entry)
-		}
+		entryErr = checkEntrypoint(entry)
 	}
 	cwd := expandHome(r.CWD)
 	if cwd == "" {
@@ -149,11 +143,25 @@ func makeJob(name string, r rawJob, dir string) (Job, error) {
 		cwd = filepath.Join(dir, cwd)
 	}
 	return Job{
-		Name: name, Dir: dir, Owner: r.Owner, ScheduleText: r.Schedule, WindowText: r.Window,
+		Name: name, Dir: dir, EntrypointErr: entryErr, Owner: r.Owner, ScheduleText: r.Schedule, WindowText: r.Window,
 		CWD: filepath.Clean(cwd), Entrypoint: filepath.Clean(entry), Guard: r.Guard,
 		Timeout: timeout, Grace: grace, Retries: r.Retries, RetryAfter: retryAfter,
 		Isolation: isolation, Requires: r.Requires, Enabled: enabled, Schedule: s, Window: w,
 	}, nil
+}
+
+func checkEntrypoint(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("entrypoint %q: %w", path, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("entrypoint %q is not a file", path)
+	}
+	if info.Mode().Perm()&0111 == 0 {
+		return fmt.Errorf("entrypoint %q is not executable", path)
+	}
+	return nil
 }
 
 func duration(value *string, field string, fallback time.Duration) (time.Duration, error) {

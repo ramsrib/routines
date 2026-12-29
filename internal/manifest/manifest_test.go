@@ -103,7 +103,7 @@ func TestLoadValidation(t *testing.T) {
 		{"bad window", "schedule='daily'\nwindow='25:00-26:00'\nentrypoint='job'"},
 		{"bad timeout", "schedule='daily'\ntimeout='later'\nentrypoint='job'"},
 		{"bad isolation", "schedule='daily'\nisolation='vm'\nentrypoint='job'"},
-		{"missing entrypoint", "schedule='daily'\nentrypoint='absent'"},
+		{"no entrypoint", "schedule='daily'"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -114,6 +114,19 @@ func TestLoadValidation(t *testing.T) {
 				t.Fatalf("error=%v", err)
 			}
 		})
+	}
+}
+
+func TestMissingEntrypointBreaksOnlyItsJob(t *testing.T) {
+	path := writeFixture(t, t.TempDir(), "[jobs.broken]\nschedule='daily'\nentrypoint='absent'\n[jobs.good]\nschedule='daily'\nentrypoint='job'\n[jobs.off]\nschedule='daily'\nentrypoint='absent'\nenabled=false\n")
+	m, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, broken := range map[string]bool{"broken": true, "good": false, "off": false} {
+		if err := m.Jobs[name].EntrypointErr; (err != nil) != broken {
+			t.Errorf("%s: EntrypointErr=%v, want an error: %v", name, err, broken)
+		}
 	}
 }
 

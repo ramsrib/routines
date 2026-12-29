@@ -32,7 +32,7 @@ func TestTickRechecksAfterGuard(t *testing.T) {
 	}{
 		{"retry crosses regular boundary", "every:1h", "", 1, true},
 		{"window closes during retry guard", "every:1h", "10:00-11:00", 1, false},
-		{"window closes during zero-retry guard", "every:30m", "10:00-11:00", 0, true},
+		{"window closes during zero-retry guard", "every:30m", "10:00-11:00", 0, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -741,6 +741,16 @@ func TestPendingTimeoutAlertKeepsItsStatus(t *testing.T) {
 	run(5, "not-due")
 	if got := hookLines(t, dir); len(got) != 2 || !strings.HasPrefix(got[1], "failure|example|timeout|was stopped") {
 		t.Fatalf("want the retried alert to say timeout, got %q", got)
+	}
+}
+
+func TestPendingAlertForExit124IsNotCalledATimeout(t *testing.T) {
+	dir, run := failureFixture(t, "")
+	writeTestFile(t, filepath.Join(dir, "hook-down"), "")
+	run(0, "124")
+	run(5, "not-due")
+	if got := hookLines(t, dir); len(got) != 2 || !strings.HasPrefix(got[1], "failure|example|fail|failed with exit 124") {
+		t.Fatalf("want the retried alert to say fail, got %q", got)
 	}
 }
 

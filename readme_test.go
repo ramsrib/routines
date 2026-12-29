@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,9 @@ func TestREADMEPlistOutlastsTheDefaultGrace(t *testing.T) {
 		if limit, err = time.ParseDuration(string(found[1]) + "s"); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if !strings.Contains(string(readme), "**Upgrading:** an agent set up before the README had `ExitTimeOut`") {
+		t.Error("the README should tell owners of an older agent to add ExitTimeOut")
 	}
 	if grace := m.Jobs["a"].Grace; limit <= grace {
 		t.Errorf("the README's agent is killed after %v, within the default grace of %v", limit, grace)

@@ -94,7 +94,8 @@ dispatcher sends SIGTERM to the job's process group and sends SIGKILL after
 is `timeout` with exit code 124 even if cleanup succeeds.
 
 A guard still running at `timeout` is stopped the same way. That, or a guard
-that can't start, counts as a skip, and the tick prints the reason.
+that can't start, counts as a skip, and the tick prints the reason. A manual
+`routines run` then exits 1; it exits 0 when the guard itself says no.
 
 Stopping `routines` itself (Ctrl-C, or launchd unloading the agent) also stops
 the job it is running, with the same grace. That run is not recorded, so the
@@ -200,17 +201,27 @@ works well; launchd coalesces a catch-up run after wake):
 ```
 
 `ExitTimeOut` is how long launchd waits for `routines` when the agent is
-unloaded. Keep it above your longest `grace`: after launchd's own 5 seconds it
-would kill `routines` before a slow job has stopped, and that job would go on
-running by itself.
+unloaded. Keep it above your longest `grace`. The default is up to the system
+(5 seconds on macOS 27) and shorter than the default `grace`: launchd would kill
+`routines` before a slow job has stopped, and that job would go on running by
+itself.
+
+**Upgrading:** an agent set up before the README had `ExitTimeOut` needs it too.
+Add the key to its plist, then reload it when no job is running:
+
+```bash
+launchctl bootout gui/$(id -u)/<label>
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist
+```
 
 **Linux** — a systemd user timer (`OnStartupSec=1min`,
 `OnUnitActiveSec=15min`, `Persistent=true`) invoking
 `routines tick --trigger systemd`.
 
 `tick` logs skipped or failed jobs and exits 0. If it can't do its work, because
-the manifest is invalid (an enabled job's `entrypoint` is missing, say) or a lock
-or state update fails, `tick` reports the error and exits nonzero. State (last runs, lock) lives in
+the manifest is invalid or a lock or state update fails, `tick` reports the error
+and exits nonzero. It also exits nonzero while an enabled job's `entrypoint` is
+missing or not executable; that job fails when it is due, and the others run. State (last runs, lock) lives in
 `~/.local/state/routines/`.
 
 ## Security

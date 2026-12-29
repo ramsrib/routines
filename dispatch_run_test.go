@@ -177,3 +177,24 @@ entrypoint = "job"
 		t.Error("the job ran at 08:50, outside its 05:00-06:00 window")
 	}
 }
+
+func TestGuardWithoutAnAnswerFailsAManualRun(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name, fields string
+		want         int
+	}{
+		{"declines", "guard='exit 1'", 0},
+		{"times out", "guard='sleep 20'\ntimeout='150ms'", 1},
+		{"can't start", "guard='true'\ncwd='gone'", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir, cli := cliFixture(t, "[jobs.a]\nschedule='daily'\nentrypoint='job'\n"+tt.fields+"\n", map[string]string{"job": "#!/bin/sh\ntouch ran\n"})
+			out, code := output(t, cli("run", "a"))
+			if code != tt.want || !strings.Contains(out, "a: skip (guard") || exists(filepath.Join(dir, "ran")) {
+				t.Errorf("exit %d, want %d and a skip:\n%s", code, tt.want, out)
+			}
+		})
+	}
+}
