@@ -281,7 +281,7 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, clock func() t
 		announced := js.LastBlocked != "" || runner.OnBlocked(j, message) == nil
 		return saveJob(stateDir, j.Name, blocked(js, runAt, announced))
 	}
-	pass, guardErr := runner.Guard(j, stateDir)
+	pass, guardErr := askGuard(j, stateDir)
 	if interruptedExit(guardErr) != 0 {
 		return guardErr
 	}
@@ -307,7 +307,7 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, clock func() t
 	// Record the run before the hook: a hook that hangs or a tick killed
 	// meanwhile must not make the job run again.
 	if result.Broken() && js.LastFailed == "" && j.OnFailure != "" {
-		js.FailureAlert, js.AlertStatus = failureMessage(j, result), result.Status
+		js.FailureAlert = failureMessage(j, result)
 	}
 	if err := saveJob(stateDir, j.Name, js); err != nil {
 		return err
@@ -323,10 +323,23 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, clock func() t
 	return saveJob(stateDir, j.Name, js)
 }
 
+// timeoutMessage starts the message of every timeout and of nothing else.
+const timeoutMessage = "was stopped at its"
+
+// alertStatus tells the status of the run that message is about. The state file
+// keeps only the message, and the job's last exit code can't tell a timeout from
+// a job that exited 124 by itself.
+func alertStatus(message string) string {
+	if strings.HasPrefix(message, timeoutMessage+" ") {
+		return "timeout"
+	}
+	return "fail"
+}
+
 func failureMessage(j manifest.Job, result runner.Result) string {
 	what := fmt.Sprintf("failed with exit %d", result.ExitCode)
 	if result.Status == "timeout" {
-		what = fmt.Sprintf("was stopped at its %s timeout", shortDuration(j.Timeout))
+		what = fmt.Sprintf("%s %s timeout", timeoutMessage, shortDuration(j.Timeout))
 	}
 	if result.Log == "" {
 		return what
@@ -353,29 +366,23 @@ func retryAlert(j manifest.Job, js state.JobState, now time.Time) state.JobState
 	if js.FailureAlert == "" {
 		return js
 	}
-	if js.AlertStatus == "" { // saved by a version that didn't keep it
-		js.AlertStatus = "fail"
-		if js.LastExit == 124 {
-			js.AlertStatus = "timeout"
-		}
-	}
 	return announceFailure(j, js, now)
 }
 
 // announceFailure sends js.FailureAlert with on_failure, once per broken episode.
 // An alert that didn't go out stays there for the next tick.
 func announceFailure(j manifest.Job, js state.JobState, now time.Time) state.JobState {
-	if runner.OnFailure(j, js.AlertStatus, js.FailureAlert) != nil {
+	if runner.OnFailure(j, alertStatus(js.FailureAlert), js.FailureAlert) != nil {
 		return js
 	}
-	js.FailureAlert, js.AlertStatus, js.LastFailed = "", "", now.Format(time.RFC3339)
+	js.FailureAlert, js.LastFailed = "", now.Format(time.RFC3339)
 	return js
 }
 
 // announceRecovery ends a broken episode. LastFailed survives a failed hook,
 // so the next good run tries again.
 func announceRecovery(j manifest.Job, js state.JobState, status string) state.JobState {
-	js.FailureAlert, js.AlertStatus = "", ""
+	js.FailureAlert = ""
 	if js.LastFailed != "" && runner.OnRecovery(j, status) == nil {
 		js.LastFailed = ""
 	}
@@ -431,7 +438,7 @@ func runOne(path, configDir string, args []string) int {
 		return 1
 	}
 	if !*force {
-		pass, guardErr := runner.Guard(j, stateDir)
+		pass, guardErr := askGuard(j, stateDir)
 		if code := interruptedExit(guardErr); code != 0 {
 			fmt.Fprintf(os.Stderr, "job %q: %v\n", name, guardErr)
 			return code
@@ -516,6 +523,15 @@ func saveJob(dir, name string, job state.JobState) error {
 
 func retryPolicy(j manifest.Job, js state.JobState) schedule.Retry {
 	return schedule.Retry{Limit: j.Retries, Count: js.RetryCount, After: j.RetryAfter, Failed: js.LastRunFailed()}
+}
+
+// askGuard runs the job's guard, unless the job has lost its script. That is a
+// failure to report, and a guard that looks for the script would hide it.
+func askGuard(j manifest.Job, stateDir string) (bool, error) {
+	if j.EntrypointErr != nil {
+		return true, nil
+	}
+	return runner.Guard(j, stateDir)
 }
 
 // guardSkipText tells a guard that said no from one that gave no answer.

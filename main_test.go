@@ -744,13 +744,23 @@ func TestPendingTimeoutAlertKeepsItsStatus(t *testing.T) {
 	}
 }
 
-func TestPendingAlertForExit124IsNotCalledATimeout(t *testing.T) {
-	dir, run := failureFixture(t, "")
-	writeTestFile(t, filepath.Join(dir, "hook-down"), "")
-	run(0, "124")
-	run(5, "not-due")
-	if got := hookLines(t, dir); len(got) != 2 || !strings.HasPrefix(got[1], "failure|example|fail|failed with exit 124") {
-		t.Fatalf("want the retried alert to say fail, got %q", got)
+// The state file of any version holds only the message and the exit code.
+func TestPendingAlertStatusComesFromItsMessage(t *testing.T) {
+	for message, want := range map[string]string{
+		"failed with exit 124; log: x":           "fail",
+		"was stopped at its 10m timeout; log: x": "timeout",
+	} {
+		t.Run(want, func(t *testing.T) {
+			dir, run := failureFixture(t, "")
+			pending := state.JobState{LastRun: time.Now().Format(time.RFC3339), LastStatus: want, LastExit: 124, FailureAlert: message}
+			if err := state.Save(filepath.Join(dir, "routines", "state.json"), state.State{Jobs: map[string]state.JobState{"example": pending}}); err != nil {
+				t.Fatal(err)
+			}
+			run(5, "not-due")
+			if got := hookLines(t, dir); len(got) != 1 || got[0] != "failure|example|"+want+"|"+message {
+				t.Fatalf("want one alert with status %s, got %q", want, got)
+			}
+		})
 	}
 }
 

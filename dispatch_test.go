@@ -106,6 +106,10 @@ func TestMissingScriptFailsOnlyItsJob(t *testing.T) {
 [jobs.broken]
 schedule = "daily"
 entrypoint = "gone"
+[jobs.guarded]
+schedule = "daily"
+entrypoint = "gone"
+guard = "test -x ./gone"
 [jobs.good]
 schedule = "daily"
 entrypoint = "job"
@@ -118,8 +122,11 @@ entrypoint = "job"
 	if !exists(filepath.Join(dir, "ran")) {
 		t.Error("the other job did not run")
 	}
-	if b, _ := os.ReadFile(filepath.Join(dir, "alerts")); string(b) != "broken\n" {
-		t.Errorf("want one alert about the broken job, got %q", b)
+	if b, _ := os.ReadFile(filepath.Join(dir, "alerts")); string(b) != "broken\nguarded\n" {
+		t.Errorf("want one alert about each broken job, got %q", b)
+	}
+	if out, code := output(t, cli("run", "guarded")); code != 1 {
+		t.Errorf("manual run: exit %d, want 1:\n%s", code, out)
 	}
 	for _, command := range []string{"list", "status"} {
 		if out, code := output(t, cli(command)); code != 1 || !strings.Contains(out, "good ") {

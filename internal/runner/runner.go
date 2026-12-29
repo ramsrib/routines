@@ -9,7 +9,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -36,8 +38,8 @@ type Interrupted struct{ Signal syscall.Signal }
 func (e Interrupted) Error() string { return "interrupted: " + e.Signal.String() }
 
 // Guard reports whether the job's guard lets it run. An error means the guard
-// gave no answer: it could not start, ran into the job's timeout, or was
-// Interrupted.
+// gave no answer: it could not start, called a command that can't run, ran into
+// the job's timeout, or was Interrupted.
 func Guard(job manifest.Job, stateDir string) (bool, error) {
 	if job.Guard == "" {
 		return true, nil
@@ -52,6 +54,15 @@ func Guard(job manifest.Job, stateDir string) (bool, error) {
 	}
 	if timedOut {
 		return false, fmt.Errorf("stopped at the job's %s timeout", job.Timeout)
+	}
+	var exit *exec.ExitError
+	if errors.As(exitErr, &exit) {
+		switch exit.ExitCode() { // how a shell reports it
+		case 126:
+			return false, errors.New("exit 126, a command in it can't be executed")
+		case 127:
+			return false, errors.New("exit 127, a command in it was not found")
+		}
 	}
 	return exitErr == nil, nil
 }
@@ -109,7 +120,7 @@ func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (
 	if err != nil {
 		return Result{}, err
 	}
-	defer prune(scratchBase, scratch, true)
+	defer prune(scratchBase, "", true)
 	var logFile *os.File
 	logPath, err := claim(logDir, logSuffix, now, func(path string) (err error) {
 		logFile, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0600)
@@ -118,7 +129,7 @@ func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (
 	if err != nil {
 		return Result{}, err
 	}
-	defer prune(logDir, logPath, false)
+	defer prune(logDir, logSuffix, false)
 	defer logFile.Close()
 	cmd := exec.Command(job.Entrypoint)
 	cmd.Dir = job.CWD
@@ -253,62 +264,75 @@ func signalGroup(pgid int, sig syscall.Signal, name string, log io.Writer) {
 	}
 }
 
-// A run's log and scratch directory are named after its start, as an absolute
-// time: local time alone goes backwards when a clock change ends or the machine
-// travels west. Jobs may keep files of their own in the log directory, so names
-// ending in logSuffix are reserved for the logs captured here.
+// A run's log and scratch directory are named after its start and numbered:
+// <timestamp>.<number>.run.log. Only the number orders them. The clock can be
+// set back, local time moves with the machine, and a job can change any file
+// time. Jobs may keep files of their own in the log directory, so names of this
+// form are reserved for the logs captured here.
 const (
-	stampFormat = "2006-01-02T15-04-05.000000000-0700"
-	logSuffix   = ".run.log"
-	keepRuns    = 10
+	logSuffix = ".run.log"
+	keepRuns  = 10
 )
 
-// claim creates a path in dir named after start. create must fail if the path
-// exists; claim then tries the next nanosecond, so no run reuses another's.
+var runName = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\.(\d+)$`)
+
+// runNumber returns the number in the name of a log or scratch directory, or 0
+// for any other name.
+func runNumber(name, suffix string) int {
+	stem, ok := strings.CutSuffix(name, suffix)
+	match := runName.FindStringSubmatch(stem)
+	if !ok || match == nil {
+		return 0
+	}
+	number, err := strconv.Atoi(match[1])
+	if err != nil {
+		return 0
+	}
+	return number
+}
+
+// claim creates the path of a new run in dir, numbered one higher than the
+// latest there. create must fail if the path exists.
 func claim(dir, suffix string, start time.Time, create func(path string) error) (string, error) {
-	for ; ; start = start.Add(1) {
-		path := filepath.Join(dir, start.Format(stampFormat)+suffix)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	number := 1
+	for _, e := range entries {
+		number = max(number, runNumber(e.Name(), suffix)+1)
+	}
+	for ; ; number++ {
+		path := filepath.Join(dir, fmt.Sprintf("%s.%d%s", start.Format("2006-01-02T15-04-05"), number, suffix))
 		if err := create(path); !errors.Is(err, os.ErrExist) {
 			return path, err
 		}
 	}
 }
 
-// prune removes the oldest run logs, or scratch directories, beyond keepRuns.
-// The run that just finished owns current, which always stays: its job can have
-// changed any file time, and the clock can have been set back.
-func prune(dir, current string, dirs bool) {
+// prune removes all but the latest keepRuns run logs, or scratch directories.
+func prune(dir, suffix string, dirs bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	type run struct {
-		name  string
-		start time.Time
-	}
-	var older []run
+	var runs []string
 	for _, e := range entries {
-		if e.IsDir() != dirs || e.Name() == filepath.Base(current) {
-			continue
+		// Scratch directories are all ours. Those from older versions have no
+		// number and count as the oldest.
+		if e.IsDir() == dirs && (dirs || runNumber(e.Name(), suffix) > 0) {
+			runs = append(runs, e.Name())
 		}
-		stamp, isLog := strings.CutSuffix(e.Name(), logSuffix)
-		start, err := time.Parse(stampFormat, stamp)
-		if !dirs && (!isLog || err != nil) {
-			continue // the job's own
-		}
-		// Scratch directories are all ours. Names from older versions don't
-		// parse and count as the oldest.
-		older = append(older, run{e.Name(), start})
 	}
-	sort.Slice(older, func(a, b int) bool {
-		if !older[a].start.Equal(older[b].start) {
-			return older[a].start.After(older[b].start)
+	sort.Slice(runs, func(a, b int) bool {
+		if na, nb := runNumber(runs[a], suffix), runNumber(runs[b], suffix); na != nb {
+			return na > nb
 		}
-		return older[a].name > older[b].name
+		return runs[a] > runs[b]
 	})
-	for i, r := range older {
-		if i >= keepRuns-1 {
-			_ = os.RemoveAll(filepath.Join(dir, r.name))
+	for i, name := range runs {
+		if i >= keepRuns {
+			_ = os.RemoveAll(filepath.Join(dir, name))
 		}
 	}
 }

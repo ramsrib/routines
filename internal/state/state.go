@@ -16,10 +16,9 @@ type JobState struct {
 	LastStatus    string `json:"last_status,omitempty"`
 	LastExit      int    `json:"last_exit"`
 	LastGuardSkip string `json:"last_guard_skip,omitempty"`
-	LastBlocked   string `json:"last_blocked,omitempty"`         // when on_blocked announced the current blocked episode; a run clears it
-	LastFailed    string `json:"last_failed,omitempty"`          // when on_failure announced the current broken episode; on_recovery clears it
-	FailureAlert  string `json:"failure_alert,omitempty"`        // on_failure message that has not gone out yet; the next tick retries it
-	AlertStatus   string `json:"failure_alert_status,omitempty"` // the run's status that goes with FailureAlert
+	LastBlocked   string `json:"last_blocked,omitempty"`  // when on_blocked announced the current blocked episode; a run clears it
+	LastFailed    string `json:"last_failed,omitempty"`   // when on_failure announced the current broken episode; on_recovery clears it
+	FailureAlert  string `json:"failure_alert,omitempty"` // on_failure message that has not gone out yet; the next tick retries it
 	RetryCount    int    `json:"retry_count,omitempty"`
 }
 

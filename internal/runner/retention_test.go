@@ -10,7 +10,7 @@ import (
 	"github.com/ramsrib/routines/internal/manifest"
 )
 
-// Runs that start in the same instant three at a time, by a job that gives its
+// Runs that all start in the same instant, by a job that gives its
 // scratch directory and log an old date, as `rsync -a` does.
 func TestRetentionKeepsTheLatestRuns(t *testing.T) {
 	t.Parallel()
@@ -21,7 +21,7 @@ func TestRetentionKeepsTheLatestRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	logs, scratch := filepath.Join(dir, "logs", "job"), filepath.Join(dir, "scratch", "job")
-	own := []string{"2026-01-01.log", "2026-01-01T10-00-00.log", "2026-01-01T10-00-00.000000001.log", "report.run.log"}
+	own := []string{"2026-01-01.log", "2026-01-01T10-00-00.log", "2026-01-01T10-00-00.000000001.log", "2026-01-01T10-00-00.run.log", "report.run.log", "report.7.run.log"}
 	for _, d := range []string{logs, filepath.Join(scratch, "2026-01-01T10-00-00-123")} { // the latter from an older version
 		if err := os.MkdirAll(d, 0700); err != nil {
 			t.Fatal(err)
@@ -35,8 +35,8 @@ func TestRetentionKeepsTheLatestRuns(t *testing.T) {
 	job := manifest.Job{Name: "job", Entrypoint: entry, CWD: dir, Timeout: 10 * time.Second, Grace: time.Second}
 	now := time.Now()
 	var results []Result
-	for i := range keepRuns + 2 {
-		result, err := Run(job, "manual", dir, dir, now.Add(time.Duration(i/3)*time.Millisecond))
+	for range keepRuns + 2 {
+		result, err := Run(job, "manual", dir, dir, now)
 		if err != nil || result.Status != "ok" {
 			t.Fatalf("Run()=(%+v, %v)", result, err)
 		}
@@ -94,9 +94,16 @@ func TestRetentionWhenTheClockGoesBack(t *testing.T) {
 	if kept(0) || !kept(1) || !kept(keepRuns) {
 		t.Errorf("after travelling west only the oldest run should go: %v %v %v", kept(0), kept(1), kept(keepRuns))
 	}
-	run(start.Add(-24 * time.Hour)) // the clock itself was set back
-	if !kept(keepRuns + 1) {
-		t.Error("the log of the run that just finished is gone")
+	for range 3 { // the clock itself was set back
+		run(start.Add(-24 * time.Hour))
+	}
+	for i := range logs {
+		if want := i >= len(logs)-keepRuns; kept(i) != want {
+			t.Errorf("after the clock went back: log of run %d kept=%v, want the last %d", i, kept(i), keepRuns)
+		}
+	}
+	if left, err := os.ReadDir(filepath.Join(dir, "scratch", "job")); err != nil || len(left) != keepRuns || !strings.HasSuffix(left[0].Name(), ".12") {
+		t.Errorf("scratch directories should follow the same order, got %v (%v)", left, err)
 	}
 }
 

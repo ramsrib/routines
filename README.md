@@ -93,8 +93,9 @@ dispatcher sends SIGTERM to the job's process group and sends SIGKILL after
 `grace` if processes remain. The log records the signals sent, and the result
 is `timeout` with exit code 124 even if cleanup succeeds.
 
-A guard still running at `timeout` is stopped the same way. That, or a guard
-that can't start, counts as a skip, and the tick prints the reason. A manual
+A guard still running at `timeout` is stopped the same way. That, a guard that
+can't start, or one that exits 126 or 127 (a command in it can't run or is
+missing) counts as a skip, and the tick prints the reason. A manual
 `routines run` then exits 1; it exits 0 when the guard itself says no.
 
 Stopping `routines` itself (Ctrl-C, or launchd unloading the agent) also stops
@@ -173,8 +174,9 @@ treated as a failure.
 
 - Non-interactive; exit code = status (0 ok, 10 reported, anything else
   broken); stdout/stderr captured to
-  `~/.config/routines/logs/<name>/<timestamp>.run.log` (last 10 kept). A job may
-  put files of its own there under any other name; they are its to clean up.
+  `~/.config/routines/logs/<name>/<timestamp>.<number>.run.log` (last 10 kept;
+  the number goes up by one with each run). A job may put files of its own there
+  under any other name; they are its to clean up.
 - Environment: `ROUTINE_NAME`, `ROUTINE_TRIGGER` (`launchd`/`manual`/...),
   `ROUTINE_SCRATCH` (fresh per-run dir), `ROUTINE_LOG_DIR`.
 - Long work must detach itself (tmux, task queue, remote box) and return —
@@ -221,7 +223,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist
 `tick` logs skipped or failed jobs and exits 0. If it can't do its work, because
 the manifest is invalid or a lock or state update fails, `tick` reports the error
 and exits nonzero. It also exits nonzero while an enabled job's `entrypoint` is
-missing or not executable; that job fails when it is due, and the others run. State (last runs, lock) lives in
+missing or not executable; that job fails when it is due, whatever its guard says,
+and the others run. State (last runs, lock) lives in
 `~/.local/state/routines/`.
 
 ## Security

@@ -187,6 +187,8 @@ func TestGuardWithoutAnAnswerFailsAManualRun(t *testing.T) {
 		{"declines", "guard='exit 1'", 0},
 		{"times out", "guard='sleep 20'\ntimeout='150ms'", 1},
 		{"can't start", "guard='true'\ncwd='gone'", 1},
+		{"calls a missing command", "guard='exec ./missing'", 1},
+		{"calls something not executable", "guard='exec /'", 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -194,6 +196,9 @@ func TestGuardWithoutAnAnswerFailsAManualRun(t *testing.T) {
 			out, code := output(t, cli("run", "a"))
 			if code != tt.want || !strings.Contains(out, "a: skip (guard") || exists(filepath.Join(dir, "ran")) {
 				t.Errorf("exit %d, want %d and a skip:\n%s", code, tt.want, out)
+			}
+			if gaveReason := strings.Contains(out, "a: skip (guard: "); gaveReason != (tt.want == 1) {
+				t.Errorf("reason printed=%v, want %v:\n%s", gaveReason, tt.want == 1, out)
 			}
 		})
 	}
