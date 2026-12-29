@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,5 +121,30 @@ func TestFailedStartsArePrunedToo(t *testing.T) {
 		if left, err := os.ReadDir(filepath.Join(dir, sub, "job")); err != nil || len(left) != keepRuns {
 			t.Errorf("%s: %d left (%v), want %d", sub, len(left), err, keepRuns)
 		}
+	}
+}
+
+// Job names may contain a slash, so "backup/daily" keeps its scratch and logs
+// inside the directories of "backup".
+func TestPruneLeavesOtherJobsAlone(t *testing.T) {
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "daily", "2026-01-01T00-00-00.1")
+	old := filepath.Join(dir, "2026-01-01T00-00-00-123456789")
+	for _, path := range []string{nested, old} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= keepRuns; i++ {
+		if err := os.Mkdir(filepath.Join(dir, fmt.Sprintf("2026-01-02T00-00-00.%d", i)), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prune(dir, "", true)
+	if _, err := os.Stat(nested); err != nil {
+		t.Errorf("another job's scratch directory was deleted: %v", err)
+	}
+	if _, err := os.Stat(old); err == nil {
+		t.Error("the scratch directory of an older version was kept past the limit")
 	}
 }

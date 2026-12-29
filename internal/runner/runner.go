@@ -283,6 +283,9 @@ const (
 
 var runName = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\.(\d+)$`)
 
+// oldScratch matches the scratch directories of versions that didn't number them.
+var oldScratch = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d(\.\d{9})?-\d+$`)
+
 // runNumber returns the number in the name of a log or scratch directory, or 0
 // for any other name.
 func runNumber(name, suffix string) int {
@@ -325,9 +328,9 @@ func prune(dir, suffix string, dirs bool) {
 	}
 	var runs []string
 	for _, e := range entries {
-		// Scratch directories are all ours. Those from older versions have no
-		// number and count as the oldest.
-		if e.IsDir() == dirs && (dirs || runNumber(e.Name(), suffix) > 0) {
+		// Anything else isn't a run: a job's own file, or the directory of a job
+		// named "<this one>/<other>". Unnumbered scratch counts as the oldest.
+		if e.IsDir() == dirs && (runNumber(e.Name(), suffix) > 0 || dirs && oldScratch.MatchString(e.Name())) {
 			runs = append(runs, e.Name())
 		}
 	}
