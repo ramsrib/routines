@@ -94,8 +94,8 @@ dispatcher sends SIGTERM to the job's process group and sends SIGKILL after
 is `timeout` with exit code 124 even if cleanup succeeds.
 
 A guard still running at `timeout` is stopped the same way. That, a guard that
-can't start, or one that exits 126 or 127 (a command in it can't run or is
-missing) counts as a skip, and the tick prints the reason. A manual
+can't start, or one that exits 126 or 127 with an error message (a command in it
+can't run or is missing) counts as a skip, and the tick prints the reason. A manual
 `routines run` then exits 1; it exits 0 when the guard itself says no.
 
 Stopping `routines` itself (Ctrl-C, or launchd unloading the agent) also stops
@@ -223,8 +223,9 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist
 `tick` logs skipped or failed jobs and exits 0. If it can't do its work, because
 the manifest is invalid or a lock or state update fails, `tick` reports the error
 and exits nonzero. It also exits nonzero while an enabled job's `entrypoint` is
-missing or not executable; that job fails when it is due, whatever its guard says,
-and the others run. State (last runs, lock) lives in
+missing or not executable. That job fails when it is due, and the others run. If
+its guard says no, it alerts once and stays due, so a script on an unmounted disk
+runs when the disk is back. State (last runs, lock) lives in
 `~/.local/state/routines/`.
 
 ## Security

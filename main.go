@@ -112,7 +112,8 @@ func load(path string) (*manifest.Manifest, int) {
 func entrypointErrors(m *manifest.Manifest) int {
 	code := 0
 	for _, name := range names(m) {
-		if err := m.Jobs[name].EntrypointErr; err != nil {
+		j := m.Jobs[name]
+		if err := j.EntrypointErr(); j.Enabled && err != nil {
 			fmt.Fprintf(os.Stderr, "job %q: %v\n", name, err)
 			code = 1
 		}
@@ -201,7 +202,6 @@ func tick(path, configDir string, args []string, clock func() time.Time) int {
 	}
 	defer lock.Close()
 	fmt.Printf("tick %s (trigger=%s)\n", clock().Format(time.RFC3339), *trigger)
-	code = entrypointErrors(m) // when due, such a job fails and alerts like any other
 	for _, name := range names(m) {
 		j := m.Jobs[name]
 		if !j.Enabled {
@@ -220,7 +220,8 @@ func tick(path, configDir string, args []string, clock func() time.Time) int {
 			return 1
 		}
 	}
-	return code
+	// Last, as a guard may have mounted the disk that holds a script.
+	return max(code, entrypointErrors(m))
 }
 
 var errJobLock = errors.New("lock")
@@ -281,12 +282,17 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, clock func() t
 		announced := js.LastBlocked != "" || runner.OnBlocked(j, message) == nil
 		return saveJob(stateDir, j.Name, blocked(js, runAt, announced))
 	}
-	pass, guardErr := askGuard(j, stateDir)
+	pass, guardErr := runner.Guard(j, stateDir)
 	if interruptedExit(guardErr) != 0 {
 		return guardErr
 	}
 	if !pass {
 		fmt.Printf("%s: %s\n", j.Name, guardSkipText(guardErr))
+		// The guard may say no because the script is gone, for good or with its
+		// disk. That needs an alert, but the job stays due.
+		if err := j.EntrypointErr(); err != nil && js.LastFailed == "" && js.FailureAlert == "" && j.OnFailure != "" {
+			js.FailureAlert = err.Error()
+		}
 		return saveJob(stateDir, j.Name, guardSkip(retryAlert(j, js, runAt), runAt))
 	}
 	// The guard took time too.
@@ -438,7 +444,7 @@ func runOne(path, configDir string, args []string) int {
 		return 1
 	}
 	if !*force {
-		pass, guardErr := askGuard(j, stateDir)
+		pass, guardErr := runner.Guard(j, stateDir)
 		if code := interruptedExit(guardErr); code != 0 {
 			fmt.Fprintf(os.Stderr, "job %q: %v\n", name, guardErr)
 			return code
@@ -447,6 +453,10 @@ func runOne(path, configDir string, args []string) int {
 			fmt.Printf("%s: %s\n", name, guardSkipText(guardErr))
 			if err := saveJob(stateDir, name, guardSkip(js, time.Now())); err != nil {
 				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			if err := j.EntrypointErr(); err != nil {
+				fmt.Fprintf(os.Stderr, "job %q: %v\n", name, err)
 				return 1
 			}
 			if guardErr != nil { // no answer is not a no
@@ -523,15 +533,6 @@ func saveJob(dir, name string, job state.JobState) error {
 
 func retryPolicy(j manifest.Job, js state.JobState) schedule.Retry {
 	return schedule.Retry{Limit: j.Retries, Count: js.RetryCount, After: j.RetryAfter, Failed: js.LastRunFailed()}
-}
-
-// askGuard runs the job's guard, unless the job has lost its script. That is a
-// failure to report, and a guard that looks for the script would hide it.
-func askGuard(j manifest.Job, stateDir string) (bool, error) {
-	if j.EntrypointErr != nil {
-		return true, nil
-	}
-	return runner.Guard(j, stateDir)
 }
 
 // guardSkipText tells a guard that said no from one that gave no answer.

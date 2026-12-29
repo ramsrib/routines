@@ -188,16 +188,23 @@ func TestGuardWithoutAnAnswerFailsAManualRun(t *testing.T) {
 		{"times out", "guard='sleep 20'\ntimeout='150ms'", 1},
 		{"can't start", "guard='true'\ncwd='gone'", 1},
 		{"calls a missing command", "guard='exec ./missing'", 1},
+		{"probes for a missing tool in dash", "guard='exit 127'", 0}, // what `command -v tool` does there, silently
+		{"lost script", "guard='test -x ./gone'\nentrypoint='gone'", 1},
+		{"lost script of a switched-off job", "guard='test -x ./gone'\nentrypoint='gone'\nenabled=false", 1},
 		{"calls something not executable", "guard='exec /'", 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			dir, cli := cliFixture(t, "[jobs.a]\nschedule='daily'\nentrypoint='job'\n"+tt.fields+"\n", map[string]string{"job": "#!/bin/sh\ntouch ran\n"})
+			entry := "[jobs.a]\nschedule='daily'\n"
+			if !strings.Contains(tt.fields, "entrypoint") {
+				entry += "entrypoint='job'\n"
+			}
+			dir, cli := cliFixture(t, entry+tt.fields+"\n", map[string]string{"job": "#!/bin/sh\ntouch ran\n"})
 			out, code := output(t, cli("run", "a"))
 			if code != tt.want || !strings.Contains(out, "a: skip (guard") || exists(filepath.Join(dir, "ran")) {
 				t.Errorf("exit %d, want %d and a skip:\n%s", code, tt.want, out)
 			}
-			if gaveReason := strings.Contains(out, "a: skip (guard: "); gaveReason != (tt.want == 1) {
+			if gaveReason := strings.Contains(out, "a: skip (guard: ") || strings.Contains(out, `job "a": entrypoint `); gaveReason != (tt.want == 1) {
 				t.Errorf("reason printed=%v, want %v:\n%s", gaveReason, tt.want == 1, out)
 			}
 		})

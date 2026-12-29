@@ -135,6 +135,47 @@ entrypoint = "job"
 	}
 }
 
+func TestScriptOnAnUnmountedDisk(t *testing.T) {
+	t.Parallel()
+	const manifest = `on_failure = 'echo "$ROUTINE_STATUS $ROUTINE_MESSAGE" >> alerts'
+on_recovery = 'echo recovered >> alerts'
+[jobs.a]
+schedule = "daily"
+entrypoint = "volume/job"
+`
+	scripts := map[string]string{"job": "#!/bin/sh\necho ran >> runs\n"}
+	t.Run("guard waits for it", func(t *testing.T) {
+		t.Parallel()
+		dir, cli := cliFixture(t, manifest+"guard = 'test -d volume'\n", scripts)
+		for range 2 {
+			if out, code := output(t, cli("tick")); code != 1 || !strings.Contains(out, "a: skip (guard)") {
+				t.Errorf("exit %d, want 1 and a guard skip:\n%s", code, out)
+			}
+		}
+		if err := os.Mkdir(filepath.Join(dir, "volume"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(dir, "job"), filepath.Join(dir, "volume", "job")); err != nil {
+			t.Fatal(err)
+		}
+		if out, code := output(t, cli("tick")); code != 0 || !exists(filepath.Join(dir, "runs")) {
+			t.Errorf("exit %d, want the day's run once the disk is back:\n%s", code, out)
+		}
+		b, _ := os.ReadFile(filepath.Join(dir, "alerts"))
+		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+		if len(lines) != 2 || !strings.HasPrefix(lines[0], "fail entrypoint ") || lines[1] != "recovered" {
+			t.Errorf("want one alert and one recovery, got %q", b)
+		}
+	})
+	t.Run("guard mounts it", func(t *testing.T) {
+		t.Parallel()
+		dir, cli := cliFixture(t, manifest+"guard = 'mkdir volume && mv job volume/job'\n", scripts)
+		if out, code := output(t, cli("tick")); code != 0 || !exists(filepath.Join(dir, "runs")) || exists(filepath.Join(dir, "alerts")) {
+			t.Errorf("exit %d, want a good run without an alert:\n%s", code, out)
+		}
+	})
+}
+
 func TestMisplacedHookIsReported(t *testing.T) {
 	t.Parallel()
 	_, cli := cliFixture(t, "[jobs.a]\nschedule='daily'\nentrypoint='job'\n\non_failure='true'\n", map[string]string{"job": "#!/bin/sh\nexit 1\n"})

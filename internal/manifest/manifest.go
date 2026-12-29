@@ -37,7 +37,6 @@ type rawManifest struct {
 type Job struct {
 	Name, Owner, ScheduleText, WindowText, CWD, Entrypoint, Guard, Isolation string
 	Dir                                                                      string // the manifest's directory
-	EntrypointErr                                                            error  // why the entrypoint of an enabled job can't run
 	OnBlocked, OnFailure, OnRecovery                                         string // manifest-level hooks, copied to each job
 	Schedule                                                                 schedule.Schedule
 	Window                                                                   *schedule.Window
@@ -130,12 +129,6 @@ func makeJob(name string, r rawJob, dir string) (Job, error) {
 		entry = filepath.Join(dir, entry)
 	}
 	enabled := r.Enabled == nil || *r.Enabled
-	// A lost script breaks its own job, not the manifest, and a job that is
-	// switched off may do without.
-	var entryErr error
-	if enabled {
-		entryErr = checkEntrypoint(entry)
-	}
 	cwd := expandHome(r.CWD)
 	if cwd == "" {
 		cwd = dir
@@ -143,14 +136,18 @@ func makeJob(name string, r rawJob, dir string) (Job, error) {
 		cwd = filepath.Join(dir, cwd)
 	}
 	return Job{
-		Name: name, Dir: dir, EntrypointErr: entryErr, Owner: r.Owner, ScheduleText: r.Schedule, WindowText: r.Window,
+		Name: name, Dir: dir, Owner: r.Owner, ScheduleText: r.Schedule, WindowText: r.Window,
 		CWD: filepath.Clean(cwd), Entrypoint: filepath.Clean(entry), Guard: r.Guard,
 		Timeout: timeout, Grace: grace, Retries: r.Retries, RetryAfter: retryAfter,
 		Isolation: isolation, Requires: r.Requires, Enabled: enabled, Schedule: s, Window: w,
 	}, nil
 }
 
-func checkEntrypoint(path string) error {
+// EntrypointErr reports why the job's entrypoint can't run right now, or nil. It
+// is not part of Load: a lost script breaks its own job, not the manifest, and
+// it can come back with the disk it is on.
+func (j Job) EntrypointErr() error {
+	path := j.Entrypoint
 	info, err := os.Stat(path)
 	if err != nil {
 		return fmt.Errorf("entrypoint %q: %w", path, err)

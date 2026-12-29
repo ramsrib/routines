@@ -123,8 +123,8 @@ func TestMissingEntrypointBreaksOnlyItsJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, broken := range map[string]bool{"broken": true, "good": false, "off": false} {
-		if err := m.Jobs[name].EntrypointErr; (err != nil) != broken {
+	for name, broken := range map[string]bool{"broken": true, "good": false, "off": true} {
+		if err := m.Jobs[name].EntrypointErr(); (err != nil) != broken {
 			t.Errorf("%s: EntrypointErr=%v, want an error: %v", name, err, broken)
 		}
 	}
