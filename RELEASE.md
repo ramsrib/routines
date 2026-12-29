@@ -13,7 +13,8 @@ make release VERSION=v1.2.3   # exactly this version
 make release-verify           # build, sign, notarize, package the next version; publish nothing
 ```
 
-That one command runs the release on GitHub Actions and follows it to the end; no
+That one command (with `gh` 2.87 or later) runs the release on GitHub Actions and
+follows it to the end; no
 signing key is needed on the machine you run it from. It releases `origin/main`,
 so it refuses while you have commits that are not pushed. Without a checkout,
 `gh workflow run release -R ramsrib/routines` does the same (`-f bump=minor`,
