@@ -107,13 +107,19 @@ func load(path string) (*manifest.Manifest, int) {
 	return m, 0
 }
 
+// entrypointErr is manifest.Job.EntrypointErr. Tests replace it.
+var entrypointErr = manifest.Job.EntrypointErr
+
 // entrypointErrors prints the enabled jobs that have lost their script and
 // returns the exit code: 1 if there are any.
 func entrypointErrors(m *manifest.Manifest) int {
 	code := 0
 	for _, name := range names(m) {
 		j := m.Jobs[name]
-		if err := j.EntrypointErr(); j.Enabled && err != nil {
+		if !j.Enabled {
+			continue // not even a look: its disk may be stalled
+		}
+		if err := entrypointErr(j); err != nil {
 			fmt.Fprintf(os.Stderr, "job %q: %v\n", name, err)
 			code = 1
 		}
@@ -290,7 +296,7 @@ func tickJob(j manifest.Job, trigger, configDir, stateDir string, clock func() t
 		fmt.Printf("%s: %s\n", j.Name, guardSkipText(guardErr))
 		// The guard may say no because the script is gone, for good or with its
 		// disk. That needs an alert, but the job stays due.
-		if err := j.EntrypointErr(); err != nil && js.LastFailed == "" && js.FailureAlert == "" && j.OnFailure != "" {
+		if err := entrypointErr(j); err != nil && js.LastFailed == "" && js.FailureAlert == "" && j.OnFailure != "" {
 			js.FailureAlert = err.Error()
 		}
 		return saveJob(stateDir, j.Name, guardSkip(retryAlert(j, js, runAt), runAt))
@@ -455,7 +461,7 @@ func runOne(path, configDir string, args []string) int {
 				fmt.Fprintln(os.Stderr, err)
 				return 1
 			}
-			if err := j.EntrypointErr(); err != nil {
+			if err := entrypointErr(j); err != nil {
 				fmt.Fprintf(os.Stderr, "job %q: %v\n", name, err)
 				return 1
 			}

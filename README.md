@@ -94,9 +94,12 @@ dispatcher sends SIGTERM to the job's process group and sends SIGKILL after
 is `timeout` with exit code 124 even if cleanup succeeds.
 
 A guard still running at `timeout` is stopped the same way. That, a guard that
-can't start, or one that exits 126 or 127 with an error message (a command in it
-can't run or is missing) counts as a skip, and the tick prints the reason. A manual
-`routines run` then exits 1; it exits 0 when the guard itself says no.
+can't start, or one that exits 126 or 127 (a shell's codes for a command that
+can't run or is missing) gave no answer: the job is skipped, and the tick prints
+the reason. A manual `routines run` then exits 1; it exits 0 when the guard says
+no with any other code. Where `sh` is dash, `command -v tool` exits 127 for a
+missing tool, so write `command -v tool || exit 1`. What a guard prints is
+discarded.
 
 Stopping `routines` itself (Ctrl-C, or launchd unloading the agent) also stops
 the job it is running, with the same grace. That run is not recorded, so the

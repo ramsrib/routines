@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ramsrib/routines/internal/manifest"
 	"github.com/ramsrib/routines/internal/state"
 )
 
@@ -188,7 +190,8 @@ func TestGuardWithoutAnAnswerFailsAManualRun(t *testing.T) {
 		{"times out", "guard='sleep 20'\ntimeout='150ms'", 1},
 		{"can't start", "guard='true'\ncwd='gone'", 1},
 		{"calls a missing command", "guard='exec ./missing'", 1},
-		{"probes for a missing tool in dash", "guard='exit 127'", 0}, // what `command -v tool` does there, silently
+		{"hides the shell's message", "guard='exec ./missing 2>/dev/null'", 1},
+		{"says no after printing", "guard='set -x; echo checking >&2; ./missing 2>/dev/null || exit 1'", 0},
 		{"lost script", "guard='test -x ./gone'\nentrypoint='gone'", 1},
 		{"lost script of a switched-off job", "guard='test -x ./gone'\nentrypoint='gone'\nenabled=false", 1},
 		{"calls something not executable", "guard='exec /'", 1},
@@ -208,5 +211,59 @@ func TestGuardWithoutAnAnswerFailsAManualRun(t *testing.T) {
 				t.Errorf("reason printed=%v, want %v:\n%s", gaveReason, tt.want == 1, out)
 			}
 		})
+	}
+}
+
+// What a guard prints can be a secret, and a helper it leaves behind can go on
+// printing after the dispatcher is gone.
+func TestGuardOutputIsDiscarded(t *testing.T) {
+	t.Parallel()
+	dir, cli := cliFixture(t, `[jobs.a]
+schedule = "daily"
+entrypoint = "job"
+guard = "{ sleep 0.3; echo fake-token >&2; touch helper-done; } & echo fake-token; echo fake-token >&2; exit 127"
+`, map[string]string{"job": "#!/bin/sh\n"})
+	out, _ := output(t, cli("tick"))
+	if !strings.Contains(out, "a: skip (guard: exit 127: ") || strings.Contains(out, "fake-token") {
+		t.Errorf("want the exit code and nothing the guard printed:\n%s", out)
+	}
+	waitFor(t, "the helper", func() bool { return exists(filepath.Join(dir, "helper-done")) })
+	err := filepath.WalkDir(filepath.Join(dir, ".local"), func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		if strings.Contains(string(b), "fake-token") {
+			t.Errorf("guard output was kept in %s", path)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSwitchedOffJobsAreNotLookedAt(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", dir)
+	path := filepath.Join(dir, "jobs.toml")
+	writeTestFile(t, path, "[jobs.off]\nschedule='daily'\nentrypoint='gone'\nenabled=false\n[jobs.on]\nschedule='daily'\nentrypoint='job'\n")
+	writeTestFile(t, filepath.Join(dir, "job"), "#!/bin/sh\n")
+	// Stands in for a lookup on a stalled disk, which would hang.
+	t.Cleanup(func() { entrypointErr = manifest.Job.EntrypointErr })
+	var looked []string
+	entrypointErr = func(j manifest.Job) error {
+		looked = append(looked, j.Name)
+		return nil
+	}
+	for name, command := range map[string]func() int{
+		"tick":   func() int { return tick(path, dir, nil, time.Now) },
+		"list":   func() int { return list(path, io.Discard) },
+		"status": func() int { return status(path, io.Discard) },
+	} {
+		looked = nil
+		if code := command(); code != 0 || len(looked) != 1 || looked[0] != "on" {
+			t.Errorf("%s: exit %d, looked at %v, want only the job that is on", name, code, looked)
+		}
 	}
 }

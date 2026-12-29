@@ -44,16 +44,10 @@ func Guard(job manifest.Job, stateDir string) (bool, error) {
 	if job.Guard == "" {
 		return true, nil
 	}
-	// Stdout goes to the null device and stderr to a file. A pipe would make Wait
-	// block until every background child of the guard has closed it.
+	// Output goes to the null device. It can hold secrets, and a pipe would make
+	// Wait block until every background child of the guard has closed it.
 	cmd := exec.Command("sh", "-c", job.Guard)
 	cmd.Dir = job.CWD
-	stderr, err := guardStderr(job, stateDir)
-	if err != nil {
-		return false, err
-	}
-	defer stderr.Close()
-	cmd.Stderr = stderr
 	exitErr, timedOut, err := runGroup(cmd, stateDir, job.Timeout, job.Grace, io.Discard)
 	if err != nil {
 		return false, err
@@ -62,35 +56,17 @@ func Guard(job manifest.Job, stateDir string) (bool, error) {
 		return false, fmt.Errorf("stopped at the job's %s timeout", job.Timeout)
 	}
 	var exit *exec.ExitError
-	if errors.As(exitErr, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127) {
-		// A shell that can't run a command says so. `command -v` for a missing
-		// tool exits 127 as well in some shells, silently: that is a no.
-		if message := lastLine(stderr); message != "" {
-			return false, fmt.Errorf("exit %d, %s", exit.ExitCode(), message)
+	if errors.As(exitErr, &exit) {
+		// Only the exit code counts. In dash `command -v` for a missing tool exits
+		// 127 like a missing command does, and nothing tells the two apart.
+		switch exit.ExitCode() {
+		case 126:
+			return false, errors.New("exit 126: a command in it can't be executed; if that means no, make it exit 1")
+		case 127:
+			return false, errors.New("exit 127: a command in it was not found; if that means no, make it exit 1")
 		}
 	}
 	return exitErr == nil, nil
-}
-
-// guardStderr opens the file that receives the guard's stderr. Each run starts
-// it afresh, so something the guard leaves running can't fill the disk.
-func guardStderr(job manifest.Job, stateDir string) (*os.File, error) {
-	path := filepath.Join(stateDir, "guards", job.Name+".stderr")
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, err
-	}
-	return os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC|os.O_APPEND, 0600)
-}
-
-func lastLine(f *os.File) string {
-	info, err := f.Stat()
-	if err != nil {
-		return ""
-	}
-	tail := make([]byte, min(info.Size(), 1024))
-	n, _ := f.ReadAt(tail, info.Size()-int64(len(tail)))
-	lines := strings.Split(strings.TrimSpace(string(tail[:n])), "\n")
-	return lines[len(lines)-1]
 }
 
 // OnBlocked runs the manifest's on_blocked hook, if any, for a job that could
