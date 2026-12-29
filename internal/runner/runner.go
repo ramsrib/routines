@@ -37,9 +37,21 @@ type Interrupted struct{ Signal syscall.Signal }
 
 func (e Interrupted) Error() string { return "interrupted: " + e.Signal.String() }
 
-// Guard reports whether the job's guard lets it run. An error means the guard
-// gave no answer: it could not start, ended on a command that can't run, ran into
-// the job's timeout, or was Interrupted.
+// GuardNoCommand explains a no: the guard exited with a shell's code for a command
+// that is missing or can't run. It is still a no, because in dash that is also how
+// `command -v` says a tool isn't there.
+type GuardNoCommand struct{ Code int }
+
+func (e GuardNoCommand) Error() string {
+	if e.Code == 126 {
+		return "exit 126: a command in it can't be executed"
+	}
+	return "exit 127: a command in it was not found"
+}
+
+// Guard reports whether the job's guard lets it run. An error other than
+// GuardNoCommand means it gave no answer: it could not start, ran into the job's
+// timeout, or was Interrupted.
 func Guard(job manifest.Job, stateDir string) (bool, error) {
 	if job.Guard == "" {
 		return true, nil
@@ -56,15 +68,8 @@ func Guard(job manifest.Job, stateDir string) (bool, error) {
 		return false, fmt.Errorf("stopped at the job's %s timeout", job.Timeout)
 	}
 	var exit *exec.ExitError
-	if errors.As(exitErr, &exit) {
-		// Only the exit code counts. In dash `command -v` for a missing tool exits
-		// 127 like a missing command does, and nothing tells the two apart.
-		switch exit.ExitCode() {
-		case 126:
-			return false, errors.New("exit 126: a command in it can't be executed; if that means no, make it exit 1")
-		case 127:
-			return false, errors.New("exit 127: a command in it was not found; if that means no, make it exit 1")
-		}
+	if errors.As(exitErr, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127) {
+		return false, GuardNoCommand{exit.ExitCode()}
 	}
 	return exitErr == nil, nil
 }

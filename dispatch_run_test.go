@@ -185,16 +185,19 @@ func TestGuardWithoutAnAnswerFailsAManualRun(t *testing.T) {
 	for _, tt := range []struct {
 		name, fields string
 		want         int
+		reason       string // "" for a plain skip
 	}{
-		{"declines", "guard='exit 1'", 0},
-		{"times out", "guard='sleep 20'\ntimeout='150ms'", 1},
-		{"can't start", "guard='true'\ncwd='gone'", 1},
-		{"calls a missing command", "guard='exec ./missing'", 1},
-		{"hides the shell's message", "guard='exec ./missing 2>/dev/null'", 1},
-		{"says no after printing", "guard='set -x; echo checking >&2; ./missing 2>/dev/null || exit 1'", 0},
-		{"lost script", "guard='test -x ./gone'\nentrypoint='gone'", 1},
-		{"lost script of a switched-off job", "guard='test -x ./gone'\nentrypoint='gone'\nenabled=false", 1},
-		{"calls something not executable", "guard='exec /'", 1},
+		{"declines", "guard='exit 1'", 0, ""},
+		{"says no after printing", "guard='set -x; echo checking >&2; ./missing 2>/dev/null || exit 1'", 0, ""},
+		// A no too: in dash `command -v missing` exits 127. A job under `set -e` may
+		// call `routines run` and go on after the skip.
+		{"exits 127", "guard='exit 127'", 0, "guard: exit 127"},
+		{"calls a missing command", "guard='exec ./missing 2>/dev/null'", 0, "guard: exit 12"},
+		{"calls something not executable", "guard='exec /'", 0, "guard: exit 126"},
+		{"times out", "guard='sleep 20'\ntimeout='150ms'", 1, "guard: stopped"},
+		{"can't start", "guard='true'\ncwd='gone'", 1, "guard: "},
+		{"lost script", "guard='test -x ./gone'\nentrypoint='gone'", 1, `job "a": entrypoint `},
+		{"lost script of a switched-off job", "guard='test -x ./gone'\nentrypoint='gone'\nenabled=false", 1, `job "a": entrypoint `},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -207,8 +210,8 @@ func TestGuardWithoutAnAnswerFailsAManualRun(t *testing.T) {
 			if code != tt.want || !strings.Contains(out, "a: skip (guard") || exists(filepath.Join(dir, "ran")) {
 				t.Errorf("exit %d, want %d and a skip:\n%s", code, tt.want, out)
 			}
-			if gaveReason := strings.Contains(out, "a: skip (guard: ") || strings.Contains(out, `job "a": entrypoint `); gaveReason != (tt.want == 1) {
-				t.Errorf("reason printed=%v, want %v:\n%s", gaveReason, tt.want == 1, out)
+			if tt.reason == "" && !strings.Contains(out, "a: skip (guard)") || !strings.Contains(out, tt.reason) {
+				t.Errorf("want reason %q:\n%s", tt.reason, out)
 			}
 		})
 	}

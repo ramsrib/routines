@@ -465,7 +465,8 @@ func runOne(path, configDir string, args []string) int {
 				fmt.Fprintf(os.Stderr, "job %q: %v\n", name, err)
 				return 1
 			}
-			if guardErr != nil { // no answer is not a no
+			var noCommand runner.GuardNoCommand
+			if guardErr != nil && !errors.As(guardErr, &noCommand) { // no answer is not a no
 				return 1
 			}
 			return 0
