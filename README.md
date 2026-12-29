@@ -101,7 +101,8 @@ the job it is running, with the same grace. That run is not recorded, so the
 job stays due, and `routines` exits with 128 plus the signal number.
 
 A job started by another job with `routines run` is stopped along with it. The
-outer job's `grace` is the limit for both.
+outer job's `grace` is the limit for both. `ROUTINES_GROUPS_DIR` in a job's
+environment is how the two find each other: pass it on.
 
 Keys `routines` doesn't know are ignored with a warning. The hooks below
 (`on_blocked`, `on_failure`, `on_recovery`) go above the first `[jobs.<name>]`
@@ -171,8 +172,8 @@ treated as a failure.
 
 - Non-interactive; exit code = status (0 ok, 10 reported, anything else
   broken); stdout/stderr captured to
-  `~/.config/routines/logs/<name>/<timestamp>.log` (last 10 kept;
-  other files a job puts there are its own to clean up).
+  `~/.config/routines/logs/<name>/<timestamp>.run.log` (last 10 kept). A job may
+  put files of its own there under any other name; they are its to clean up.
 - Environment: `ROUTINE_NAME`, `ROUTINE_TRIGGER` (`launchd`/`manual`/...),
   `ROUTINE_SCRATCH` (fresh per-run dir), `ROUTINE_LOG_DIR`.
 - Long work must detach itself (tmux, task queue, remote box) and return —

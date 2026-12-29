@@ -15,14 +15,27 @@ import (
 // dispatcher keeps the file locked, so one left behind by a dispatcher that
 // died never counts, even once its number belongs to another process.
 
-func groupsDir(stateDir string) string { return filepath.Join(stateDir, "groups") }
+// groupsEnv hands the outermost dispatcher's registry to the ones inside it,
+// which may keep their state elsewhere.
+const groupsEnv = "ROUTINES_GROUPS_DIR"
+
+func groupsDir(stateDir string) string {
+	if dir := os.Getenv(groupsEnv); dir != "" {
+		return dir
+	}
+	dir := filepath.Join(stateDir, "groups")
+	if abs, err := filepath.Abs(dir); err == nil {
+		return abs
+	}
+	return dir
+}
 
 // registerGroup records that this process runs pgid, until release is called.
-func registerGroup(stateDir string, pgid int) (release func(), err error) {
-	if err := os.MkdirAll(groupsDir(stateDir), 0700); err != nil {
+func registerGroup(groups string, pgid int) (release func(), err error) {
+	if err := os.MkdirAll(groups, 0700); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(groupsDir(stateDir), strconv.Itoa(pgid))
+	path := filepath.Join(groups, strconv.Itoa(pgid))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
 	if err != nil {
 		return nil, err
@@ -43,8 +56,8 @@ func registerGroup(stateDir string, pgid int) (release func(), err error) {
 
 // nestedGroups lists the groups run by dispatchers inside pgid, at any depth.
 // A dispatcher that left pgid (detached work) is not among them.
-func nestedGroups(stateDir string, pgid int) []int {
-	entries, err := os.ReadDir(groupsDir(stateDir))
+func nestedGroups(groups string, pgid int) []int {
+	entries, err := os.ReadDir(groups)
 	if err != nil {
 		return nil
 	}
@@ -54,7 +67,7 @@ func nestedGroups(stateDir string, pgid int) []int {
 		if err != nil || group <= 1 {
 			continue
 		}
-		if by, ok := liveDispatcher(filepath.Join(groupsDir(stateDir), e.Name())); ok {
+		if by, ok := liveDispatcher(filepath.Join(groups, e.Name())); ok {
 			startedBy[by] = append(startedBy[by], group)
 		}
 	}

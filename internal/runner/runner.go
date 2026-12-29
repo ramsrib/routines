@@ -2,14 +2,15 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -96,10 +97,6 @@ func hook(job manifest.Job, name, command, status, message string) error {
 }
 
 func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (Result, error) {
-	stamp := now.Format("2006-01-02T15-04-05")
-	if job.Retries > 0 {
-		stamp = now.Format("2006-01-02T15-04-05.000000000")
-	}
 	logDir := filepath.Join(configDir, "logs", job.Name)
 	scratchBase := filepath.Join(stateDir, "scratch", job.Name)
 	if err := os.MkdirAll(logDir, 0700); err != nil {
@@ -108,15 +105,20 @@ func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (
 	if err := os.MkdirAll(scratchBase, 0700); err != nil {
 		return Result{}, err
 	}
-	scratch, err := os.MkdirTemp(scratchBase, stamp+"-")
+	scratch, err := claim(scratchBase, "", now, func(path string) error { return os.Mkdir(path, 0700) })
 	if err != nil {
 		return Result{}, err
 	}
-	logPath := filepath.Join(logDir, stamp+".log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_APPEND, 0600)
+	defer prune(scratchBase, scratch, true)
+	var logFile *os.File
+	logPath, err := claim(logDir, logSuffix, now, func(path string) (err error) {
+		logFile, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0600)
+		return err
+	})
 	if err != nil {
 		return Result{}, err
 	}
+	defer prune(logDir, logPath, false)
 	defer logFile.Close()
 	cmd := exec.Command(job.Entrypoint)
 	cmd.Dir = job.CWD
@@ -142,8 +144,6 @@ func Run(job manifest.Job, trigger, configDir, stateDir string, now time.Time) (
 		}
 	}
 	result.Completed = time.Now()
-	prune(logDir, 10, false)
-	prune(scratchBase, 10, true)
 	return result, nil
 }
 
@@ -160,6 +160,8 @@ func runGroup(cmd *exec.Cmd, stateDir string, timeout, grace time.Duration, log 
 		}
 	}
 	defer signal.Stop(stop)
+	groups := groupsDir(stateDir)
+	cmd.Env = append(cmd.Environ(), groupsEnv+"="+groups)
 	if err := cmd.Start(); err != nil {
 		// The start error blames the program when the directory is the problem.
 		if dirErr := enterable(cmd.Dir); dirErr != nil {
@@ -167,7 +169,7 @@ func runGroup(cmd *exec.Cmd, stateDir string, timeout, grace time.Duration, log 
 		}
 		return nil, false, err
 	}
-	release, err := registerGroup(stateDir, cmd.Process.Pid)
+	release, err := registerGroup(groups, cmd.Process.Pid)
 	if err != nil {
 		// Only a dispatcher around this one needs it; the job itself is fine.
 		fmt.Fprintf(os.Stderr, "warning: process group not registered: %v\n", err)
@@ -182,7 +184,7 @@ func runGroup(cmd *exec.Cmd, stateDir string, timeout, grace time.Duration, log 
 	case exitErr := <-done:
 		return exitErr, false, nil
 	case <-timer.C:
-		terminateGroup(cmd.Process.Pid, stateDir, grace, done, log)
+		terminateGroup(cmd.Process.Pid, groups, grace, done, log)
 		select {
 		case sig := <-stop: // it came during the cleanup
 			return nil, false, Interrupted{Signal: sig.(syscall.Signal)}
@@ -190,7 +192,7 @@ func runGroup(cmd *exec.Cmd, stateDir string, timeout, grace time.Duration, log 
 			return nil, true, nil
 		}
 	case sig := <-stop:
-		terminateGroup(cmd.Process.Pid, stateDir, grace, done, log)
+		terminateGroup(cmd.Process.Pid, groups, grace, done, log)
 		return nil, false, Interrupted{Signal: sig.(syscall.Signal)}
 	}
 }
@@ -205,7 +207,7 @@ func enterable(dir string) error {
 	return err
 }
 
-func terminateGroup(pgid int, stateDir string, grace time.Duration, done <-chan error, log io.Writer) {
+func terminateGroup(pgid int, groups string, grace time.Duration, done <-chan error, log io.Writer) {
 	signalGroup(pgid, syscall.SIGTERM, "SIGTERM", log)
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
@@ -220,20 +222,20 @@ func terminateGroup(pgid int, stateDir string, grace time.Duration, done <-chan 
 			select {
 			case <-check.C:
 			case <-timer.C:
-				killGroups(pgid, stateDir, log)
+				killGroups(pgid, groups, log)
 				return
 			}
 		}
 	case <-timer.C:
-		killGroups(pgid, stateDir, log)
+		killGroups(pgid, groups, log)
 		<-done
 	}
 }
 
 // killGroups kills pgid and the groups of the jobs started inside it with
 // `routines run`: their dispatchers die here and can't stop them any more.
-func killGroups(pgid int, stateDir string, log io.Writer) {
-	nested := nestedGroups(stateDir, pgid)
+func killGroups(pgid int, groups string, log io.Writer) {
+	nested := nestedGroups(groups, pgid)
 	signalGroup(pgid, syscall.SIGKILL, "SIGKILL", log)
 	for _, group := range nested {
 		signalGroup(group, syscall.SIGKILL, "SIGKILL", log)
@@ -251,42 +253,62 @@ func signalGroup(pgid int, sig syscall.Signal, name string, log io.Writer) {
 	}
 }
 
-// runLog matches the logs Run creates. Jobs may keep files of their own in the
-// log directory.
-var runLog = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d(\.\d{9})?\.log$`)
+// A run's log and scratch directory are named after its start, as an absolute
+// time: local time alone goes backwards when a clock change ends or the machine
+// travels west. Jobs may keep files of their own in the log directory, so names
+// ending in logSuffix are reserved for the logs captured here.
+const (
+	stampFormat = "2006-01-02T15-04-05.000000000-0700"
+	logSuffix   = ".run.log"
+	keepRuns    = 10
+)
 
-// prune keeps the most recently written run logs, or scratch directories.
-// Their names hold local time, which goes backwards when a clock change ends
-// or the machine travels west.
-func prune(dir string, keep int, dirs bool) {
+// claim creates a path in dir named after start. create must fail if the path
+// exists; claim then tries the next nanosecond, so no run reuses another's.
+func claim(dir, suffix string, start time.Time, create func(path string) error) (string, error) {
+	for ; ; start = start.Add(1) {
+		path := filepath.Join(dir, start.Format(stampFormat)+suffix)
+		if err := create(path); !errors.Is(err, os.ErrExist) {
+			return path, err
+		}
+	}
+}
+
+// prune removes the oldest run logs, or scratch directories, beyond keepRuns.
+// The run that just finished owns current, which always stays: its job can have
+// changed any file time, and the clock can have been set back.
+func prune(dir, current string, dirs bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	var found []os.FileInfo
+	type run struct {
+		name  string
+		start time.Time
+	}
+	var older []run
 	for _, e := range entries {
-		if e.IsDir() != dirs || (!dirs && !runLog.MatchString(e.Name())) {
+		if e.IsDir() != dirs || e.Name() == filepath.Base(current) {
 			continue
 		}
-		if info, err := e.Info(); err == nil {
-			found = append(found, info)
+		stamp, isLog := strings.CutSuffix(e.Name(), logSuffix)
+		start, err := time.Parse(stampFormat, stamp)
+		if !dirs && (!isLog || err != nil) {
+			continue // the job's own
 		}
+		// Scratch directories are all ours. Names from older versions don't
+		// parse and count as the oldest.
+		older = append(older, run{e.Name(), start})
 	}
-	sort.Slice(found, func(a, b int) bool {
-		if ta, tb := found[a].ModTime(), found[b].ModTime(); !ta.Equal(tb) {
-			return ta.After(tb)
+	sort.Slice(older, func(a, b int) bool {
+		if !older[a].start.Equal(older[b].start) {
+			return older[a].start.After(older[b].start)
 		}
-		return found[a].Name() > found[b].Name()
+		return older[a].name > older[b].name
 	})
-	if len(found) <= keep {
-		return
-	}
-	for _, info := range found[keep:] {
-		path := filepath.Join(dir, info.Name())
-		if dirs {
-			_ = os.RemoveAll(path)
-		} else {
-			_ = os.Remove(path)
+	for i, r := range older {
+		if i >= keepRuns-1 {
+			_ = os.RemoveAll(filepath.Join(dir, r.name))
 		}
 	}
 }

@@ -38,11 +38,12 @@ func TestInterruptStopsTheJob(t *testing.T) {
 		{"tick", "[jobs.a]\nschedule='daily'\nentrypoint='hang'\n[jobs.b]\nschedule='daily'\nentrypoint='mark'\n", []string{"tick"}, syscall.SIGTERM},
 		{"guard", "[jobs.a]\nschedule='daily'\nentrypoint='mark'\nguard='exec ./hang'\n", []string{"tick"}, syscall.SIGTERM},
 		{"nested run with a longer grace", "[jobs.a]\nschedule='daily'\nentrypoint='outer'\ngrace='500ms'\n[jobs.b]\nschedule='daily'\nentrypoint='stubborn'\ngrace='20s'\nenabled=false\n", []string{"tick"}, syscall.SIGTERM},
+		{"nested run with its own state", "[jobs.a]\nschedule='daily'\nentrypoint='outer-elsewhere'\ngrace='500ms'\n[jobs.b]\nschedule='daily'\nentrypoint='stubborn'\ngrace='20s'\nenabled=false\n", []string{"tick"}, syscall.SIGTERM},
 		{"cleanup after a timeout", "[jobs.a]\nschedule='daily'\nentrypoint='cleanup'\ntimeout='1s'\n[jobs.b]\nschedule='daily'\nentrypoint='mark'\n", []string{"tick"}, syscall.SIGTERM},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			dir, cli := cliFixture(t, tt.body, map[string]string{"hang": hang, "outer": outer, "stubborn": stubborn, "cleanup": cleanup, "mark": "#!/bin/sh\ntouch marked\n"})
+			dir, cli := cliFixture(t, tt.body, map[string]string{"hang": hang, "outer": outer, "outer-elsewhere": strings.Replace(outer, "exec", "XDG_STATE_HOME=$PWD/inner exec", 1), "stubborn": stubborn, "cleanup": cleanup, "mark": "#!/bin/sh\ntouch marked\n"})
 			cmd := cli(tt.args...)
 			// A shell's background job ignores SIGINT and passes that on. A
 			// signal this process handles is back to its default in the child.
